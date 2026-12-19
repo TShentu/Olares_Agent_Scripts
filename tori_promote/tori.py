@@ -22,6 +22,10 @@ def report(d, key):
     b = q.batch(d, key)
     rows = q.jobs(d, key)
     label = {
+        "confirming": "PR 已创建",
+        "done": "PR 已创建",
+        "abnormal": "PR 异常",
+        "unconfirmed": "PR 已创建，状态未确认",
         "ready": "待审核",
         "open": "Draft PR 已创建",
         "merged": "已合并",
@@ -227,6 +231,11 @@ def worker(key):
                 finally:
                     notify(key)
             else:
+                # The request lock serializes confirmation with delivery and batch retries.
+                cutoff = time.time() - q.CONFIRM_DELAY
+                for row in q.jobs(d, key):
+                    if row["status"] == "confirming" and row["updated"] <= cutoff:
+                        q.confirm(d, b, row)
                 notify(key)
     except e.Retry:
         return
@@ -237,37 +246,15 @@ def heartbeat():
         for ack in d.execute("SELECT batch FROM receipts WHERE sent IS NULL AND attempts<3"):
             q.spawn("receipt", ack[0], detached=True)
         # Recover orphaned work and failed notifications. A live worker holds its request lock.
-        waiting = d.execute("""SELECT DISTINCT b.id FROM batches b JOIN jobs j ON b.id=j.batch
+        waiting = d.execute(
+            """SELECT DISTINCT b.id FROM batches b JOIN jobs j ON b.id=j.batch
             WHERE j.status IN ('queued','retry','pushing','creating') OR b.delivery_error IS NOT NULL
-            OR (b.chat!='' AND (b.reported IS NULL OR b.reported LIKE '%已入队%'))""").fetchall()
+            OR (j.status='confirming' AND j.updated<=?)
+            OR (b.chat!='' AND b.reported IS NULL)""",
+            (time.time() - q.CONFIRM_DELAY,),
+        ).fetchall()
         for row in waiting:
             q.spawn("worker", row[0], detached=True)
-        rows = d.execute(
-            """SELECT j.*,b.dst FROM jobs j JOIN batches b ON b.id=j.batch
-            WHERE status IN ('open','ready') AND updated<? ORDER BY updated LIMIT 15""",
-            (time.time() - 50,),
-        ).fetchall()
-        changed = set()
-        for row in rows:
-            try:
-                target = e.config()["repos"][row["dst"]]
-                pr = e.api(f"repos/{target['repo']}/pulls/{row['pr']}")
-                if pr["html_url"] != row["link"]:
-                    raise e.Stop("配置已变化，无法核实原 PR")
-                q.complete(d, row["batch"], row["app"], pr)
-                if (
-                    pr["state"] != "open"
-                    or row["detail"]
-                    or (row["status"] == "open") != pr.get("draft", True)
-                ):
-                    changed.add(row["batch"])
-            except e.Stop as ex:
-                q.update(d, row["batch"], row["app"], detail="状态查询失败 " + str(ex))
-                changed.add(row["batch"])
-                if isinstance(ex, e.Retry):
-                    break
-        for key in changed:
-            notify(key)
 
 
 def main(argv):

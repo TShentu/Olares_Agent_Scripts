@@ -154,7 +154,7 @@ class Cases(unittest.TestCase):
                 self.submit()
             with patch.object(e, "api", return_value=[self.pr]):
                 self.submit()
-            self.assertEqual(self.row()["status"], "open")
+            self.assertEqual(self.row()["status"], "confirming")
             push.assert_called_once()
             post.assert_called_once()
 
@@ -192,19 +192,61 @@ class Cases(unittest.TestCase):
                 self.assertEqual(self.row()["status"], expected)
         self.assertIn("网络中断", self.row()["detail"])
 
-    def test_heartbeat(self):
+    def check_confirmation(self, result, expected):
         q.complete(self.d, self.key, "sample", self.pr)
-        q.update(self.d, self.key, "sample", updated=0)
-        self.d.execute("UPDATE jobs SET updated=0")
-        self.d.execute("UPDATE batches SET reported='old',delivery_error=NULL")
+
+        def dispatch(op, key, detached):
+            self.assertEqual(op, "worker")
+            tori.worker(key)
+
         with (
-            patch.object(e, "api", return_value=dict(self.pr, state="closed", merged_at="now")),
+            patch.object(e, "api", side_effect=[result]) as api,
+            patch.object(q, "spawn", side_effect=dispatch) as spawn,
+            patch.object(tori, "child") as child,
             patch.object(tori, "reply", return_value="omt_1") as reply,
         ):
+            tori.notify(self.key)
+            tori.heartbeat()
+            api.assert_not_called()
+            spawn.assert_not_called()
+            self.d.execute("UPDATE jobs SET updated=0")
+            tori.heartbeat()
+            self.assertEqual(self.row()["status"], expected)
+            self.d.execute("UPDATE jobs SET updated=0")
             tori.heartbeat()
             tori.heartbeat()
-            self.assertEqual(self.row()["status"], "merged")
-            reply.assert_called_once()
+            api.assert_called_once_with("repos/org/b/pulls/4", again=False)
+            self.assertEqual(reply.call_count, 1 if expected == "done" else 2)
+            spawn.assert_called_once()
+            child.assert_not_called()
+            self.assertIsNone(q.batch(self.d, self.key)["delivery_error"])
+
+    def test_confirm_open_once(self):
+        self.check_confirmation(dict(self.pr, draft=False), "done")
+
+    def test_confirm_draft_once(self):
+        self.check_confirmation(dict(self.pr, draft=True, mergeable=None), "done")
+
+    def test_bot_closed(self):
+        self.check_confirmation(dict(self.pr, state="closed"), "closed")
+
+    def test_confirm_conflict(self):
+        self.check_confirmation(dict(self.pr, mergeable=False), "abnormal")
+
+    def test_confirm_timeout_terminal(self):
+        self.check_confirmation(e.Retry("timeout"), "unconfirmed")
+
+    def test_confirm_bad_response(self):
+        self.check_confirmation(dict(self.pr, html_url="other"), "unconfirmed")
+
+    def test_no_legacy_pr_monitoring(self):
+        with patch.object(e, "api") as api, patch.object(q, "spawn") as spawn:
+            for status in ("ready", "open", "closed", "merged"):
+                self.d.execute("UPDATE jobs SET updated=0,status=?,pr=306", (status,))
+                self.d.execute("UPDATE batches SET reported='already delivered',delivery_error=NULL")
+                tori.heartbeat()
+            api.assert_not_called()
+            spawn.assert_not_called()
 
     def test_thread_isolation(self):
         key, _ = q.enqueue("--batch a b", "m3", "chat", "owner")

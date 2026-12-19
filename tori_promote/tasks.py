@@ -15,6 +15,8 @@ import engine as e
 
 os.umask(0o077)
 
+CONFIRM_DELAY = 30
+
 
 def db():
     e.STATE.mkdir(mode=0o700, exist_ok=True)
@@ -136,10 +138,32 @@ def refuse(d, row, ex):
 
 
 def complete(d, key, app, pr):
-    status = "open" if pr["state"] == "open" else ("merged" if pr.get("merged_at") else "closed")
-    if status == "open" and not pr.get("draft", True):
-        status = "ready"
+    # Only newly created or recovered open PRs need a single delayed read.
+    status = {"open": "confirming", "closed": "closed"}.get(pr.get("state"), "unconfirmed")
     update(d, key, app, status=status, pr=pr["number"], link=pr["html_url"], detail="")
+
+
+def confirm(d, b, row):
+    key, app = b["id"], row["app"]
+    try:
+        target = e.config()["repos"][b["dst"]]
+        path = f"repos/{target['repo']}/pulls/{row['pr']}"
+        pr = e.api(path, again=False)
+        if pr.get("html_url") != row["link"] or pr.get("number") != row["pr"]:
+            raise e.Stop("返回的 PR 与创建记录不一致")
+        if pr.get("state") == "closed":
+            status, detail = "closed", ""
+        elif pr.get("state") != "open":
+            raise e.Stop("未返回有效的 PR 状态")
+        elif pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
+            status, detail = "abnormal", "存在合并冲突"
+        else:
+            status, detail = "done", ""
+    except Exception as exc:
+        # A known PR must never go back through the submission retry path.
+        status = "unconfirmed"
+        detail = str(exc) if isinstance(exc, e.Stop) else type(exc).__name__
+    update(d, key, app, status=status, detail=detail)
 
 
 def submit(d, b, row, target, source, base, opened):

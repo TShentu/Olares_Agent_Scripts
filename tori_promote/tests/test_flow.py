@@ -102,10 +102,33 @@ else:
                     rows = q.jobs(d, k)
                     self.assertEqual(
                         [r["status"] for r in rows],
-                        ["open", "open", "failed", "failed"],
+                        ["confirming", "confirming", "failed", "failed"],
                         tori.report(d, k),
                     )
                     self.assertEqual(q.batch(d, k)["thread"], "omt_fixture")
+                    self.assertFalse((base / (k + ".json")).exists())
+                    self.assertTrue(all(r["link"] for r in rows[:2]))
+                    d.execute("UPDATE jobs SET updated=0")
+                    with (
+                        patch.object(
+                            e,
+                            "api",
+                            side_effect=[
+                                dict(number=1, state=state, html_url=r["link"])
+                                for r, state in zip(rows, ["open", "closed"])
+                            ],
+                        ) as api,
+                        patch.object(tori, "reply", return_value="omt_fixture") as reply,
+                        patch.object(tori, "child") as child,
+                    ):
+                        tori.worker(k)
+                        tori.worker(k)
+                        self.assertEqual(
+                            [r["status"] for r in q.jobs(d, k)], ["done", "closed", "failed", "failed"]
+                        )
+                        self.assertEqual(api.call_count, 2)
+                        reply.assert_called_once()
+                        child.assert_not_called()
                 for app in ("alpha", "beta"):
                     spec = json.loads((base / (app + ".json")).read_text())
                     self.assertTrue(spec["draft"])

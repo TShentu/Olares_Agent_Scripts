@@ -134,7 +134,7 @@ def git(*args, **kw):
     )
 
 
-def api(path, body=None):
+def api(path, body=None, *, again=True):
     args = ["gh", "api", "--hostname", "github.com", path]
     if body is None:
         return json.loads(
@@ -142,7 +142,7 @@ def api(path, body=None):
                 "读取 " + path.split("?")[0],
                 *args,
                 timeout=4 if path == "user" else 9,
-                again=path != "user",
+                again=again and path != "user",
             )
         )
     return json.loads(
