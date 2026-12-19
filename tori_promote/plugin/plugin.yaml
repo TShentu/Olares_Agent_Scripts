@@ -1,0 +1,8 @@
+name: tori-promote
+label: Tori Promote
+kind: standalone
+version: 1.1.0
+description: Submit one or more apps to the next repository from Feishu.
+provides_commands: [app]
+provides_tools: []
+provides_hooks: []

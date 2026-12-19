@@ -1,0 +1,239 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import engine as e
+import tasks as q
+import tori
+import plugin
+
+
+class Cases(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        for name, v in (
+            ("ROOT", self.path),
+            ("STATE", self.path / "state"),
+            ("CACHE", self.path / "cache.git"),
+        ):
+            p = patch.object(e, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = dict(
+            login="bot",
+            repos=dict(
+                test=dict(repo="org/a", branch="main"),
+                preview=dict(repo="org/b", branch="main", fork="bot/b"),
+            ),
+        )
+        (self.path / "repos.json").write_text(json.dumps(self.cfg))
+        self.d = q.db()
+        self.addCleanup(self.d.close)
+        self.key, _ = q.enqueue("sample", "m1", "chat", "owner")
+        self.d.execute("UPDATE batches SET sha='s' WHERE id=?", (self.key,))
+        self.b = q.batch(self.d, self.key)
+        self.pr = dict(
+            number=4,
+            html_url="https://github.com/org/b/pull/4",
+            state="open",
+            title="[NEW][sample][1.0.0]",
+            base={"ref": "main"},
+            head=dict(ref="tori/promote/sample/" + self.key, repo=dict(full_name="bot/b")),
+        )
+
+    def row(self):
+        return q.jobs(self.d, self.key)[0]
+
+    def test_route(self):
+        self.assertEqual(e.route(self.cfg, "test"), "preview")
+        with self.assertRaises(e.Stop):
+            e.route(self.cfg, "preview")
+        self.cfg["repos"]["prod"] = dict(repo="org/c", fork="bot/c", branch="main")
+        self.assertEqual(e.route(self.cfg, "preview"), "prod")
+        self.assertEqual(q.request("--batch a b")[0], "test")
+        self.assertEqual(q.request("a --from preview")[0], "preview")
+
+    def test_batch_dedup(self):
+        key, _ = q.enqueue("--batch a,b a，c\nb", "m2", "chat")
+        self.assertEqual([r["app"] for r in q.jobs(self.d, key)], ["a", "b", "c"])
+        self.assertEqual(q.enqueue("sample", "m1", "chat"), (self.key, False))
+
+    def test_haro_args(self):
+        self.assertEqual(
+            q.request('--from test --batch\nabc\ndef,abc --dry-run --title "fix image"'),
+            ("test", True, ["abc", "def"], "fix image"),
+        )
+        for raw in ("a b", "a --apply --dry-run", "--batch", "a --actor user", "--batch a --force"):
+            with self.assertRaises(e.Stop):
+                q.request(raw)
+
+    def test_untrusted(self):
+        for text in [
+            "..",
+            "a/evil",
+            "$foo",
+            "x ;",
+            "a --from prod",
+            "--force",
+            "--apps",
+            "",
+            "/tmp/keys",
+        ]:
+            with self.assertRaises(e.Stop):
+                q.request(text)
+
+    def test_semver(self):
+        self.assertLess(e.version("1.9.9"), e.version("1.10.1"))
+        self.assertLess(e.version("1.2.0-rc.2"), e.version("1.2.0-rc.10"))
+        self.assertLess(e.version("1.2.0-rc.2"), e.version("1.2.0"))
+        self.assertEqual(e.version("1.0.0+x"), e.version("1.0.0"))
+
+    def test_git_snapshot(self):
+        subprocess.run(["git", "init", "--bare", "-q", str(e.CACHE)], check=True)
+
+        def blob(s):
+            return e.git("hash-object", "-w", "--stdin", data=s.encode())
+
+        def tree(entries):
+            return e.git(
+                "mktree", data="".join(f"{kind} {sha}\t{name}\n" for kind, sha, name in entries).encode()
+            )
+
+        def ref(ver, extra):
+            app = tree(
+                [
+                    ("100644 blob", blob("version: " + ver), "Chart.yaml"),
+                    ("100755 blob", blob("x"), extra),
+                ]
+            )
+            root = tree([("040000 tree", app, "sample"), ("100644 blob", blob(ver), "README")])
+            return e.git("commit-tree", root, "-m", "fixture")
+
+        a, b = ref("2.0.1", "new"), ref("1.0.0", "remove")
+        title = e.inspect_app(a, b, "sample")
+        self.assertIn("[UPDATE]", title)
+        rev = e.snapshot(a, b, "sample", title)
+        self.assertEqual(e.git("rev-parse", a + ":sample"), e.git("rev-parse", rev + ":sample"))
+        self.assertEqual(e.git("rev-parse", b + ":README"), e.git("rev-parse", rev + ":README"))
+        for src, dst, msg in [(a, a, "版本相同"), (b, a, "目标版本更高")]:
+            with self.assertRaisesRegex(e.Stop, msg):
+                e.inspect_app(src, dst, "sample")
+
+    def submit(self, opened=None):
+        q.submit(
+            self.d,
+            self.b,
+            self.row(),
+            self.cfg["repos"]["preview"],
+            self.cfg["repos"]["test"],
+            "base",
+            opened or [],
+        )
+
+    def test_duplicate(self):
+        with patch.object(e, "push") as push, self.assertRaisesRegex(e.Stop, "已有 PR"):
+            self.submit([self.pr])
+        push.assert_not_called()
+
+    def test_lost_post(self):
+        with (
+            patch.object(e, "inspect_app", return_value="title"),
+            patch.object(e, "snapshot", return_value="rev"),
+            patch.object(e, "push") as push,
+            patch.object(e, "create", side_effect=e.Retry("timeout")) as post,
+        ):
+            with self.assertRaises(e.Retry):
+                self.submit()
+            with patch.object(e, "api", return_value=[self.pr]):
+                self.submit()
+            self.assertEqual(self.row()["status"], "open")
+            push.assert_called_once()
+            post.assert_called_once()
+
+    def test_lost_push(self):
+        with (
+            patch.object(e, "inspect_app", return_value="title"),
+            patch.object(e, "snapshot", return_value="rev"),
+            patch.object(e, "push", side_effect=e.Retry("timeout")),
+            patch.object(e, "remote", return_value="rev"),
+            patch.object(e, "create", return_value=self.pr) as post,
+        ):
+            self.submit()
+            post.assert_called_once()
+        self.assertEqual(self.row()["pr"], 4)
+
+    def test_offline_before_lock(self):
+        with patch.object(e, "api", side_effect=e.Retry("offline")), patch.object(e, "fetch") as fetch:
+            with self.assertRaises(e.Retry):
+                e.prepare(self.cfg, "test", "preview", None)
+            fetch.assert_not_called()
+
+    def test_notification_recovery(self):
+        with patch.object(tori, "reply", side_effect=[TimeoutError(), "omt_2"]) as post:
+            tori.notify(self.key)
+            self.assertTrue(q.batch(self.d, self.key)["delivery_error"])
+            tori.notify(self.key)
+            tori.notify(self.key)
+            self.assertEqual(post.call_count, 2)
+            self.assertIsNone(q.batch(self.d, self.key)["delivery_error"])
+
+    def test_connectivity(self):
+        with patch.object(e, "prepare", side_effect=e.Retry("网络中断")):
+            for expected in ["retry", "retry", "failed"]:
+                q.process(self.key)
+                self.assertEqual(self.row()["status"], expected)
+        self.assertIn("网络中断", self.row()["detail"])
+
+    def test_heartbeat(self):
+        q.complete(self.d, self.key, "sample", self.pr)
+        q.update(self.d, self.key, "sample", updated=0)
+        self.d.execute("UPDATE jobs SET updated=0")
+        self.d.execute("UPDATE batches SET reported='old',delivery_error=NULL")
+        with (
+            patch.object(e, "api", return_value=dict(self.pr, state="closed", merged_at="now")),
+            patch.object(tori, "reply", return_value="omt_1") as reply,
+        ):
+            tori.heartbeat()
+            tori.heartbeat()
+            self.assertEqual(self.row()["status"], "merged")
+            reply.assert_called_once()
+
+    def test_thread_isolation(self):
+        key, _ = q.enqueue("--batch a b", "m3", "chat", "owner")
+        with patch.object(tori, "reply", side_effect=lambda b, text: "omt_" + b["message"]) as post:
+            for k in (key, self.key, key):
+                tori.notify(k)
+            self.assertEqual(post.call_count, 2)
+            self.assertNotEqual(q.batch(self.d, key)["thread"], q.batch(self.d, self.key)["thread"])
+
+    def test_plugin_gate(self):
+        s = types.SimpleNamespace(
+            user_id="stranger",
+            chat_type="group",
+            chat_id="group",
+            thread_id=None,
+            is_bot=False,
+            message_id="om_msg",
+        )
+        with (
+            patch.object(plugin, "owner", return_value="owner"),
+            patch.object(plugin.subprocess, "run") as run,
+        ):
+            self.assertIn("仅限", plugin.app("promote sample", source=s, platform="feishu"))
+            run.assert_not_called()
+            s.user_id = "owner"
+            run.return_value = types.SimpleNamespace(returncode=0, stdout="")
+            self.assertIsNone(plugin.app("promote sample", source=s, platform="feishu"))
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["message"], "om_msg")
+
+
+if __name__ == "__main__":
+    unittest.main()

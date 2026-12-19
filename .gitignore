@@ -219,3 +219,9 @@ repo_stats/output/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Tori local installation
+tori_promote/repos.json
+tori_promote/state/
+tori_promote/*.log
+tori_promote/.env*
