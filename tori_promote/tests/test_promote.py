@@ -214,6 +214,90 @@ class Cases(unittest.TestCase):
             self.assertEqual(post.call_count, 2)
             self.assertNotEqual(q.batch(self.d, key)["thread"], q.batch(self.d, self.key)["thread"])
 
+    def test_only_new_group_requests(self):
+        q.enqueue("sample", "m1", "chat", acknowledge=True)
+        q.enqueue("sample", "dm", "chat", thread="dm", acknowledge=True)
+        q.enqueue("sample", "cli")
+        with self.assertRaises(e.Stop):
+            q.enqueue("--batch", "bad", "chat", acknowledge=True)
+        self.assertEqual(self.d.execute("SELECT count(*) FROM receipts").fetchone()[0], 0)
+        key, _ = q.enqueue("--batch a b", "om_b", "chat", acknowledge=True)
+        self.assertEqual(q.enqueue("--batch a b", "om_b", "chat", acknowledge=True), (key, False))
+        self.assertEqual(self.d.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+        with patch.object(
+            tori,
+            "feishu_client",
+            return_value=(
+                unittest.mock.Mock(return_value={"data": {"reaction_id": "ok"}}),
+                "token",
+                "app",
+            ),
+        ) as client:
+            tori.receipt(key)
+            tori.receipt(key)
+            client.return_value[0].assert_called_once_with(
+                "im/v1/messages/om_b/reactions", {"reaction_type": {"emoji_type": "Get"}}, "token"
+            )
+
+    def test_lost_receipt(self):
+        key, _ = q.enqueue("a", "om_a", "chat", acknowledge=True)
+
+        def page(app, more):
+            return {
+                "data": {
+                    "items": [
+                        {
+                            "operator": {"operator_id": app, "operator_type": "app"},
+                            "reaction_type": {"emoji_type": "Get"},
+                        }
+                    ],
+                    "has_more": more,
+                    "page_token": "a/b",
+                }
+            }
+
+        with patch.object(
+            tori,
+            "feishu_client",
+            return_value=(
+                unittest.mock.Mock(
+                    side_effect=[TimeoutError(), page("other", True), page("bot", False)]
+                ),
+                "token",
+                "bot",
+            ),
+        ) as client:
+            tori.receipt(key)
+            self.assertEqual(self.d.execute("SELECT error FROM receipts").fetchone()[0], "TimeoutError")
+            tori.receipt(key)
+            tori.receipt(key)
+            row = self.d.execute("SELECT * FROM receipts").fetchone()
+            self.assertTrue(row["sent"])
+            self.assertEqual(row["attempts"], 2)
+            self.assertIsNone(row["error"])
+            calls = client.return_value[0].call_args_list
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(calls[-1].args[0].endswith("page_token=a%2Fb"))
+            self.assertEqual(q.jobs(self.d, key)[0]["tries"], 0)
+
+    def test_receipt_heartbeat_limit(self):
+        key, _ = q.enqueue("a", "om_3", "chat", acknowledge=True)
+        self.d.execute("UPDATE batches SET reported='delivered'")
+        self.d.execute("UPDATE jobs SET status='failed'")
+        self.d.execute("UPDATE batches SET delivery_error=NULL")
+        with (
+            patch.object(tori, "react", side_effect=TimeoutError()) as react,
+            patch.object(q, "spawn") as spawn,
+        ):
+            tori.receipt(key)
+            tori.heartbeat()
+            spawn.assert_called_once_with("receipt", key, detached=True)
+            for _ in range(3):
+                tori.receipt(key)
+            tori.heartbeat()
+            self.assertEqual(react.call_count, 3)
+            self.assertEqual(spawn.call_count, 1)
+
     def test_plugin_gate(self):
         s = types.SimpleNamespace(
             user_id="stranger",
@@ -233,6 +317,10 @@ class Cases(unittest.TestCase):
             run.return_value = types.SimpleNamespace(returncode=0, stdout="")
             self.assertIsNone(plugin.app("promote sample", source=s, platform="feishu"))
             self.assertEqual(json.loads(run.call_args.kwargs["input"])["message"], "om_msg")
+            self.assertTrue(json.loads(run.call_args.kwargs["input"])["acknowledge"])
+            s.chat_type = "dm"
+            plugin.app("promote sample", source=s, platform="feishu")
+            self.assertFalse(json.loads(run.call_args.kwargs["input"])["acknowledge"])
 
 
 if __name__ == "__main__":

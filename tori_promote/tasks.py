@@ -29,6 +29,8 @@ def db():
       batch TEXT, app TEXT, status TEXT DEFAULT 'queued', detail TEXT DEFAULT '',
       rev TEXT, base TEXT, title TEXT, pushed INTEGER DEFAULT 0, pr INTEGER, link TEXT,
       tries INTEGER DEFAULT 0, updated REAL, PRIMARY KEY(batch,app));
+    CREATE TABLE IF NOT EXISTS receipts(
+      batch TEXT PRIMARY KEY, attempts INTEGER DEFAULT 0, sent REAL, error TEXT);
     CREATE INDEX IF NOT EXISTS pending ON jobs(status,updated);
     CREATE TRIGGER IF NOT EXISTS notify_change AFTER UPDATE OF status,detail ON jobs
     WHEN NEW.status<>OLD.status OR NEW.detail<>OLD.detail
@@ -81,7 +83,7 @@ def request(raw):
     return src, dry, list(dict.fromkeys(names)), title
 
 
-def enqueue(raw, message, chat="", actor="cli", thread="", parent=""):
+def enqueue(raw, message, chat="", actor="cli", thread="", parent="", acknowledge=False):
     src, dry, apps, suffix = request(raw)
     dst = e.route(e.config(), src)
     key = hashlib.sha256((chat + "/" + message).encode()).hexdigest()[:20]
@@ -98,6 +100,8 @@ def enqueue(raw, message, chat="", actor="cli", thread="", parent=""):
             "INSERT INTO jobs(batch,app,updated,title) VALUES(?,?,?,?)",
             [(key, a, now, suffix) for a in apps],
         )
+        if acknowledge and chat and thread != "dm":
+            d.execute("INSERT INTO receipts(batch) VALUES(?)", (key,))
         d.commit()
     return key, True
 

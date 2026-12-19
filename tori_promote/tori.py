@@ -39,16 +39,16 @@ def report(d, key):
     return "\n".join(lines)
 
 
-def reply(b, text):
+def feishu_client():
     import urllib.request
     from dotenv import dotenv_values
 
     creds = dotenv_values(HOME / ".env")
 
-    def post(path, obj, token=None):
+    def request(path, obj=None, token=None):
         req = urllib.request.Request(
             "https://open.feishu.cn/open-apis/" + path,
-            json.dumps(obj).encode(),
+            json.dumps(obj).encode() if obj is not None else None,
             {"Content-Type": "application/json; charset=utf-8"},
         )
         if token:
@@ -59,10 +59,66 @@ def reply(b, text):
             raise e.Stop("飞书回复错误 " + str(data.get("code")))
         return data
 
-    token = post(
+    token = request(
         "auth/v3/tenant_access_token/internal",
         {"app_id": creds["FEISHU_APP_ID"], "app_secret": creds["FEISHU_APP_SECRET"]},
     )["tenant_access_token"]
+    return request, token, creds["FEISHU_APP_ID"]
+
+
+def react(message, reconcile):
+    request, token, app_id = feishu_client()
+    path = "im/v1/messages/" + message + "/reactions"
+    if reconcile:
+        from urllib.parse import quote
+
+        query = path + "?reaction_type=Get&page_size=50"
+        url = query
+        while True:
+            data = request(url, token=token)["data"]
+            for item in data.get("items") or []:
+                operator = item.get("operator", {})
+                if (
+                    operator.get("operator_type") == "app"
+                    and operator.get("operator_id") == app_id
+                    and item["reaction_type"]["emoji_type"] == "Get"
+                ):
+                    return
+            if not data.get("has_more"):
+                break
+            url = query + "&page_token=" + quote(data["page_token"], safe="")
+    data = request(path, {"reaction_type": {"emoji_type": "Get"}}, token)["data"]
+    if not data.get("reaction_id"):
+        raise e.Stop("飞书未返回表情 ID")
+
+
+def receipt(key):
+    # A separate process keeps DNS and the Feishu API off the GitHub path.
+    try:
+        with e.lock("receipt-" + key), closing(q.db()) as d:
+            row = d.execute(
+                """SELECT r.attempts,b.message FROM receipts r JOIN batches b ON b.id=r.batch
+                        WHERE r.batch=? AND r.sent IS NULL AND r.attempts<3""",
+                (key,),
+            ).fetchone()
+            if not row:
+                return
+            d.execute("UPDATE receipts SET attempts=attempts+1 WHERE batch=?", (key,))
+            try:
+                bounded(react, row["message"], bool(row["attempts"]))
+            except Exception as exc:
+                d.execute(
+                    "UPDATE receipts SET error=? WHERE batch=?",
+                    (str(exc) if isinstance(exc, e.Stop) else type(exc).__name__, key),
+                )
+            else:
+                d.execute("UPDATE receipts SET sent=?,error=NULL WHERE batch=?", (time.time(), key))
+    except e.Retry:
+        return
+
+
+def reply(b, text):
+    post, token, _ = feishu_client()
     thread = b["thread"]
     for n in range(0, len(text), 3000):
         data = post(
@@ -82,10 +138,10 @@ def reply(b, text):
     return thread
 
 
-def bounded_reply(b, text):
+def bounded(func, *args):
     # urllib socket timeouts do not cover the system DNS resolver.
     if threading.current_thread() is not threading.main_thread():
-        return reply(b, text)
+        return func(*args)
 
     def expired(*_):
         raise TimeoutError("Feishu delivery timeout")
@@ -93,7 +149,7 @@ def bounded_reply(b, text):
     old = signal.signal(signal.SIGALRM, expired)
     try:
         signal.alarm(6)
-        return reply(b, text)
+        return func(*args)
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, old)
@@ -109,7 +165,7 @@ def notify(key):
             d.execute("UPDATE batches SET delivery_error=NULL WHERE id=?", (key,))
             return
         try:
-            thread = bounded_reply(b, text)
+            thread = bounded(reply, b, text)
             d.execute(
                 "UPDATE batches SET reported=?,thread=?,delivery_error=NULL WHERE id=?",
                 (text, thread, key),
@@ -153,7 +209,12 @@ def worker(key):
     try:
         with e.lock("request-" + key), closing(q.db()) as d:
             b = q.batch(d, key)
-            if not b["reported"] and any(r["status"] == "queued" for r in q.jobs(d, key)):
+            group_ack = d.execute("SELECT 1 FROM receipts WHERE batch=?", (key,)).fetchone()
+            if (
+                not group_ack
+                and not b["reported"]
+                and any(r["status"] == "queued" for r in q.jobs(d, key))
+            ):
                 notify(key)
             if any(r["status"] in ("queued", "retry", "creating", "pushing") for r in q.jobs(d, key)):
                 try:
@@ -173,6 +234,8 @@ def worker(key):
 
 def heartbeat():
     with e.lock("heartbeat"), closing(q.db()) as d:
+        for ack in d.execute("SELECT batch FROM receipts WHERE sent IS NULL AND attempts<3"):
+            q.spawn("receipt", ack[0], detached=True)
         # Recover orphaned work and failed notifications. A live worker holds its request lock.
         waiting = d.execute("""SELECT DISTINCT b.id FROM batches b JOIN jobs j ON b.id=j.batch
             WHERE j.status IN ('queued','retry','pushing','creating') OR b.delivery_error IS NOT NULL
@@ -211,11 +274,16 @@ def main(argv):
     op, *args = argv
     if op == "intake":
         try:
-            key, new = q.enqueue(**json.load(sys.stdin))
+            payload = json.load(sys.stdin)
+            key, new = q.enqueue(**payload)
             if new:
                 q.spawn("worker", key, detached=True)
+                if payload.get("acknowledge"):
+                    q.spawn("receipt", key, detached=True)
         except e.Stop as exc:
             print(str(exc))
+    elif op == "receipt":
+        receipt(*args)
     elif op == "resume":
         (key,) = args
         with closing(q.db()) as d:

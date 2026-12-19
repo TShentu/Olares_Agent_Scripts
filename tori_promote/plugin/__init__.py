@@ -35,6 +35,7 @@ def app(raw_args, *, source, session_id="", platform="", **kw):
         raw_args = parts[1]
         payload = dict(
             raw=raw_args,
+            acknowledge=source.chat_type in ("group", "thread"),
             message=source.message_id,
             chat=source.chat_id,
             actor=source.user_id,

@@ -32,6 +32,11 @@ def smoke(app, expected):
         (dest / "tori.py").write_text(
             base
             + """
+def feishu_client():
+    raise AssertionError("live Feishu calls disabled")
+def react(message,reconcile):
+    assert not reconcile
+    (e.STATE/(message+'.ack')).touch(exist_ok=False)
 def reply(b,text):
     thread = b['thread'] or 'omt_'+b['message']
     with (e.STATE/(b['id']+'.out')).open('a') as f:
@@ -64,12 +69,21 @@ main(sys.argv[1:])
         with closing(q.db()) as d:
             while time.monotonic() - clock < 37:
                 bs = d.execute("SELECT * FROM batches ORDER BY created").fetchall()
-                if len(bs) == 2 and all(
-                    b["reported"]
-                    and b["thread"]
-                    and not b["delivery_error"]
-                    and all(r["status"] in ("failed", "retry", "checked") for r in q.jobs(d, b["id"]))
-                    for b in bs
+                if (
+                    len(bs) == 2
+                    and d.execute(
+                        "SELECT count(*) FROM receipts WHERE sent IS NOT NULL AND attempts=1"
+                    ).fetchone()[0]
+                    == 2
+                    and all(
+                        b["reported"]
+                        and b["thread"]
+                        and not b["delivery_error"]
+                        and all(
+                            r["status"] in ("failed", "retry", "checked") for r in q.jobs(d, b["id"])
+                        )
+                        for b in bs
+                    )
                 ):
                     break
                 time.sleep(0.25)
@@ -77,7 +91,9 @@ main(sys.argv[1:])
             for i, b in enumerate(bs):
                 k = b["id"]
                 lines = [json.loads(x) for x in (e.STATE / (k + ".out")).read_text().splitlines()]
-                assert len(lines) == 2 and lines[0][0] == lines[1][0] == "omt_om_fixture" + str(i), lines
+                assert (e.STATE / (b["message"] + ".ack")).exists()
+                assert d.execute("SELECT sent FROM receipts WHERE batch=?", (k,)).fetchone()[0]
+                assert len(lines) == 1 and lines[0][0] == "omt_om_fixture" + str(i), lines
                 assert b["dry"]
                 rows = q.jobs(d, k)
                 assert rows[0]["app"] == app
@@ -95,7 +111,9 @@ main(sys.argv[1:])
                 ids.append(k)
                 source.thread_id = b["thread"]
                 sessions.append(build_session_key(source))
-                print(k, b["thread"], len(lines), "receipts", len(q.jobs(d, k)), "apps")
+                print(
+                    k, b["thread"], "1 reaction", len(lines), "thread replies", len(q.jobs(d, k)), "apps"
+                )
             assert len(set(ids)) == len(set(sessions)) == 2
             print("elapsed", round(time.monotonic() - clock, 2))
 
