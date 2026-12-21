@@ -89,8 +89,8 @@ def ingress(event, **kw):
         target = "prod" if row[1] == "preview" else "preview"
         hint = (
             f"当前有 {len(json.loads(row[2]))} 个应用到 {target} 的待确认文本清单。"
-            "只看本轮正文，明确同意整单提交或取消时直接用 decide_promote(action=confirm/cancel, reply=本轮原文)。"
-            "变更用 prepare_promote，疑问或含糊不提交。"
+            "只看本轮正文，明确同意整单提交或取消时直接 tool_call 调 decide_promote(action=confirm/cancel, reply=本轮原文)。"
+            "修改用 prepare_promote。疑问或含糊不提交，查版本用 inherit=true,dry_run=true。"
         )
         return {"action": "rewrite", "text": f"[{hint}]\n{text}"}
 

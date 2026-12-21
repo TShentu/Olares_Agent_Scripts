@@ -138,6 +138,13 @@ def prepare(p, send):
             if old and old["status"] in ("pending", "preparing") and old["expires"] > time.time()
             else None
         )
+        dry = p["args"].get("dry_run", False) if isinstance(p["args"], dict) else False
+        if active and dry is True:
+            # A read-only follow-up can never consume, replace or extend the pending list.
+            d.execute("UPDATE inbound SET candidate=NULL WHERE message=?", (mid,))
+            d.commit()
+            src, apps = resolve(d, ev, active, p["args"])
+            return preview(src, apps, True) + "\n本次只查询，原待确认清单及有效期不变。"
         d.execute(
             "UPDATE proposals SET status='replaced' WHERE actor=? AND chat=? AND thread=? AND " + ACTIVE,
             scope,
@@ -147,7 +154,6 @@ def prepare(p, send):
         except Exception:
             d.commit()  # Never restore the old list after an invalid edit.
             raise
-        dry = p["args"].get("dry_run", False)
         d.execute(
             "INSERT INTO proposals VALUES(?,?,?,?,?,?,?,'preparing',NULL,?)",
             (mid, *scope, ev["stamp"], src, json.dumps(apps), time.time() + TTL),

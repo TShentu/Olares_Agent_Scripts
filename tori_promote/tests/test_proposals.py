@@ -228,6 +228,19 @@ class Natural(unittest.TestCase):
         with self.assertRaises(e.Stop):
             n.decide(self.event("确认"))
 
+    def test_version_question_keeps_original_deadline_and_cannot_submit(self):
+        self.plan()
+        prior = self.d.execute("SELECT * FROM proposals").fetchone()
+        p = self.event("确认一下版本")
+        result = n.prepare(dict(p, args=dict(inherit=True, dry_run=True)), self.send)
+        self.assertIn("仅预检", result)
+        self.assertEqual(self.d.execute("SELECT * FROM proposals").fetchall(), [prior])
+        with self.assertRaises(e.Stop):
+            n.decide(p)
+        self.assertEqual(self.count(), 0)
+        n.decide(self.event("照清单提交"))
+        self.assertEqual(self.count(), 1)
+
     def test_bad_arguments(self):
         for params in (
             dict(apps=["invented"]),

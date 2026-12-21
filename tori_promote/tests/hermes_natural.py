@@ -40,7 +40,7 @@ e.create=e.push=feishu_client=disabled
 def reply(b,text,out):
     (e.STATE/"summary").write_text(text)
     (e.STATE/"ts").write_text(str(time.monotonic()))
-    out.append(("om_simulated", int(time.time()*1000)))
+    out.append(("om_simulated_"+b["id"], int(time.time()*1000)))
     return b["thread"]
 def spawn(*a,**kw):
     with (e.STATE/"started").open("a") as f: print(*a,file=f)
