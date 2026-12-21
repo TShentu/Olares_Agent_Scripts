@@ -1,0 +1,187 @@
+"""Run inside Hermes. Isolated queue and fake Feishu. Only GitHub reads are allowed."""
+
+import argparse
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource, Platform, build_session_key
+from gateway.session_context import set_session_vars, clear_session_vars
+from hermes_cli.plugin_command_dispatch import invoke_plugin_command
+
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+import engine as e  # noqa:E402
+import tasks as q  # noqa:E402
+import plugin  # noqa:E402
+
+
+def smoke(live):
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp)
+        for f in ("proposals.py", "tasks.py", "engine.py", "repos.json"):
+            shutil.copyfile(root / f, dest / f)
+        shutil.copytree(root / "plugin", dest / "plugin")
+        with e.lock("fetch", 5):
+            shutil.copytree(e.CACHE, dest / "state/cache.git")
+        main = (root / "tori.py").read_text().split('if __name__ == "__main__":')[0]
+        (dest / "tori.py").write_text(
+            main
+            + """
+def disabled(*a,**kw): raise AssertionError("no external writes")
+e.create=e.push=feishu_client=disabled
+def reply(b,text,out):
+    (e.STATE/"summary").write_text(text)
+    out.append(("om_simulated", int(time.time()*1000)))
+    return b["thread"]
+def spawn(*a,**kw):
+    with (e.STATE/"started").open("a") as f: print(*a,file=f)
+q.spawn=spawn
+assert sys.argv[1] in ("propose","decide")
+main(sys.argv[1:])
+"""
+        )
+        with (
+            patch.object(e, "STATE", dest / "state"),
+            patch.object(plugin, "ROOT", dest),
+            closing(q.db()) as d,
+        ):
+            owner = plugin.owner()
+            key, _ = q.enqueue("--batch colibri affine", "om_root", "oc_fixture", owner, "omt_group")
+            d.execute("UPDATE jobs SET status='failed' WHERE batch=?", (key,))
+
+            def incoming(text, mid, ref):
+                s = SessionSource(
+                    platform=Platform.FEISHU,
+                    user_id=owner,
+                    chat_id="oc_fixture",
+                    chat_type="group",
+                    thread_id="omt_group",
+                    message_id=mid,
+                )
+                raw = NS(
+                    event=NS(
+                        message=NS(
+                            message_id=mid, create_time=str(int(time.time() * 1000)), root_id="om_root"
+                        )
+                    )
+                )
+                return MessageEvent(
+                    text=text, source=s, raw_message=raw, message_id=mid, reply_to_message_id=ref
+                )
+
+            event = incoming("继续 promote 到 prod", "om_new", "om_root")
+            s = event.source
+            assert plugin.ingress(event) is None
+            tokens = set_session_vars(
+                platform="feishu",
+                session_key=build_session_key(s),
+                chat_id=s.chat_id,
+                chat_type=s.chat_type,
+                thread_id=s.thread_id,
+                user_id=owner,
+                message_id=s.message_id,
+                turn_event=event,
+            )
+            start = time.monotonic()
+            try:
+                if live:
+                    run_model(event, dest)
+                else:
+                    print(plugin.prepare({"inherit": True, "to": "prod"}))
+            finally:
+                clear_session_vars(tokens)
+            summary = (e.STATE / "summary").read_text()
+            print("proposal seconds", round(time.monotonic() - start, 3), summary)
+            assert "preview → prod" in summary and "colibri" in summary and "affine" in summary
+            assert d.execute("SELECT count(*) FROM batches").fetchone()[0] == 1
+            time.sleep(0.02)
+            event = incoming("确认", "om_yes", "om_simulated")
+            start = time.monotonic()
+            rewrite = plugin.ingress(event)
+            assert rewrite and rewrite["action"] == "rewrite"
+            event.text = rewrite["text"]
+            assert event.get_command() == "app"
+
+            def decide():
+                return invoke_plugin_command(
+                    plugin.app,
+                    event.get_command_args(),
+                    source=event.source,
+                    session_id="session",
+                    platform="feishu",
+                )
+
+            result = decide()
+            assert result is None, result
+            print("confirmation seconds", round(time.monotonic() - start, 3))
+            assert decide() is not None
+            batch = d.execute("SELECT * FROM batches WHERE message='om_yes'").fetchone()
+            assert batch["dst"] == "prod" and batch["thread"] == "omt_group"
+            assert [r["app"] for r in q.jobs(d, batch["id"])] == ["colibri", "affine"]
+            assert len((e.STATE / "started").read_text().splitlines()) == 2
+            print("PASS one simulated worker, one receipt, correct scope, replay refused")
+
+
+def run_model(event, dest):
+    # Exercise only the approved skill and preview using a disposable queue.
+    from hermes_cli.config import load_config
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from hermes_cli.plugins import discover_plugins
+    from tools.registry import registry
+    from run_agent import AIAgent
+
+    discover_plugins()
+    c = load_config()["model"]
+    runtime = resolve_runtime_provider(requested=c["provider"])
+    entry = registry.get_entry("prepare_promote")
+    assert entry
+    with patch.dict(entry.handler.__globals__, {"ROOT": dest}):
+        agent = AIAgent(
+            model=c["default"],
+            **{k: runtime[k] for k in ("provider", "api_mode", "api_key", "base_url")},
+            platform="feishu",
+            enabled_toolsets=["skills"],
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            skip_background_review=True,
+            session_id="tori-smoke-" + dest.name,
+            max_iterations=5,
+            run_budget_seconds=60,
+            side_agent=True,
+        )
+        agent.tools = [
+            v for v in agent.tools if v["function"]["name"] in ("skill_view", "prepare_promote")
+        ]
+        assert {v["function"]["name"] for v in agent.tools} == {"prepare_promote", "skill_view"}
+        result = agent.run_conversation(event.text)
+        calls = [
+            t["function"]["name"]
+            for m in result.get("messages", [])
+            for t in m.get("tool_calls", []) or []
+        ]
+        print(
+            "model",
+            c["default"],
+            "tools",
+            calls,
+            "calls",
+            result.get("api_calls"),
+            "usage",
+            getattr(agent, "session_prompt_tokens", None),
+            getattr(agent, "session_completion_tokens", None),
+        )
+        assert calls.count("prepare_promote") == 1
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", action="store_true")
+    smoke(parser.parse_args().model)

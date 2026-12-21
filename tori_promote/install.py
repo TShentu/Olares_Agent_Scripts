@@ -10,6 +10,7 @@ from dotenv import dotenv_values, set_key
 from ruamel.yaml import YAML
 
 import engine
+import tasks
 
 home = Path(os.environ.get("HERMES_HOME", "/opt/data"))
 root = Path(__file__).resolve().parent
@@ -27,6 +28,7 @@ def install():
     env = dotenv_values(home / ".env")
     if env.get("FEISHU_ALLOWED_USERS") not in ("", None, owner):
         sys.exit("Existing Feishu access list requires review")
+    tasks.db().close()
     for src, dst in [
         ("plugin/__init__.py", "plugins/tori-promote/__init__.py"),
         ("plugin/plugin.yaml", "plugins/tori-promote/plugin.yaml"),

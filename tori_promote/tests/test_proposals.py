@@ -1,0 +1,225 @@
+"""Exercise actual hook, SQLite and decision transaction with no external writes."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import engine as e
+import tasks as q
+import proposals as n
+import plugin
+
+
+class Natural(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for ctx in (
+            patch.object(e, "ROOT", root),
+            patch.object(e, "STATE", root / "state"),
+            patch.object(plugin, "ROOT", root),
+            patch.object(plugin, "owner", return_value="owner"),
+            patch.object(e, "prepare", return_value=("head", "base", [])),
+            patch.object(e, "inspect_app", return_value="[NEW][a][2.0.0] A"),
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        (root / "repos.json").write_text(
+            json.dumps(
+                dict(
+                    login="x",
+                    repos={
+                        key: dict(repo="up/" + key, fork="x/" + key, branch="main")
+                        for key in ["test", "preview", "prod"]
+                    },
+                )
+            )
+        )
+        self.d = q.db()
+        self.addCleanup(self.d.close)
+        self.ts = int(time.time() * 1000)
+        self.msg = 0
+        self.out = []
+
+    def event(self, text, tid="omt_1", quote="", actor="owner", stamp=None, chat="oc_1", bot=False):
+        self.msg += 1
+        mid = "om_" + str(self.msg)
+        self.ts += 100
+        raw = NS(message_id=mid, create_time=str(self.ts if stamp is None else stamp), root_id="om_root")
+        src = NS(
+            message_id=mid,
+            platform="feishu",
+            chat_id=chat,
+            user_id=actor,
+            thread_id=tid,
+            chat_type="group",
+            is_bot=bot,
+        )
+        self.result = plugin.ingress(
+            NS(
+                source=src,
+                message_id=mid,
+                text=text,
+                reply_to_message_id=quote,
+                raw_message=NS(event=NS(message=raw)),
+            )
+        )
+        return dict(message=mid, actor=actor, chat=chat, thread=tid, parent="parent", acknowledge=True)
+
+    def send(self, b, text, out):
+        self.out.append(text)
+        out.append(("om_reply" + b["message"], self.ts + 1))
+        return b["thread"] or "omt_1"
+
+    def plan(self, text="把 a b 推到 preview", params=None, **kw):
+        p = self.event(text, **kw)
+        n.prepare(dict(p, args=params or dict(apps=["a", "b"], to="preview")), self.send)
+        return p
+
+    def count(self):
+        return self.d.execute("SELECT count(*) FROM batches").fetchone()[0]
+
+    def test_confirmation(self):
+        self.plan(tid="")
+        self.assertIn("预计创建 2", self.out[0])
+        self.assertEqual(self.count(), 0)
+        p = self.event("确认", quote="om_root")
+        self.assertEqual(self.result["text"], "/app _decision")
+        key, new = n.decide(p)
+        self.assertTrue(new)
+        self.assertEqual(q.batch(self.d, key)["thread"], "omt_1")
+        self.assertEqual(self.d.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+        with self.assertRaises(e.Stop):
+            n.decide(p)
+
+    def test_edit_and_delayed(self):
+        a = self.plan()
+        earlier = self.event("确认")
+        self.plan("去掉 b", dict(inherit=True, exclude=["b"]))
+        for event in [
+            earlier,
+            self.event("确认", quote="om_reply" + a["message"]),
+            self.event("确认", stamp=self.ts - 300),
+        ]:
+            with self.assertRaises(e.Stop):
+                n.decide(event)
+        self.assertEqual(self.count(), 0)
+        key, _ = n.decide(self.event("可以，执行吧"))
+        self.assertEqual([r["app"] for r in q.jobs(self.d, key)], ["a"])
+
+    def test_concurrent(self):
+        self.plan()
+        clicks = [self.event("执行") for _ in range(5)]
+
+        def decide(p):
+            try:
+                return n.decide(p)[1]
+            except e.Stop:
+                return False
+
+        with ThreadPoolExecutor(5) as pool:
+            self.assertEqual(sum(pool.map(decide, clicks)), 1)
+        self.assertEqual(self.count(), 1)
+
+    def test_no_accidental_confirmation(self):
+        self.plan()
+        for text in ("确认？", "先别执行", "确认一下版本", "确认，但去掉 b", "/app _decision", "好的"):
+            p = self.event(text)
+            self.assertIsNone(self.result)
+            with self.assertRaises(e.Stop):
+                n.decide(p)
+        for kw in (
+            dict(tid="omt_2"),
+            dict(chat="oc_bad"),
+            dict(actor="other"),
+            dict(bot=True),
+            dict(stamp=0),
+        ):
+            with self.assertRaises(e.Stop):
+                n.decide(self.event("确认", **kw))
+        self.assertEqual(self.count(), 0)
+
+    def test_cancel_and_expiry(self):
+        self.plan()
+        with self.assertRaisesRegex(e.Stop, "已取消"):
+            n.decide(self.event("取消"))
+        self.plan()
+        p = self.event("确认")
+        self.d.execute("UPDATE proposals SET expires=0")
+        with self.assertRaisesRegex(e.Stop, "过期"):
+            n.decide(p)
+        self.assertEqual(self.count(), 0)
+
+    def test_ref_and_scope(self):
+        q.enqueue("--batch x y", "om_other", "oc_1", "owner", "omt_2")
+        q.enqueue("z", "om_another", "oc_1", "owner", "omt_2")
+        args = dict(inherit=True, to="prod")
+        for kw in (
+            dict(tid=""),
+            dict(tid="omt_2"),
+            dict(quote="om_missing"),
+            dict(quote="om_other", chat="oc_other"),
+        ):
+            with self.assertRaises(e.Stop):
+                self.plan("继续到 prod", args, **kw)
+        self.plan("继续到 prod", args, quote="om_other")
+        key, _ = n.decide(self.event("确认"))
+        self.assertEqual([r["app"] for r in q.jobs(self.d, key)], ["x", "y"])
+
+    def test_inherit_every_app_and_refresh(self):
+        old, _ = q.enqueue("--batch a b c", "om_root", "oc_1", "owner", "omt_1")
+        self.d.execute("UPDATE jobs SET status='failed' WHERE batch=?", (old,))
+        with patch.object(
+            e, "inspect_app", side_effect=["[NEW][a][1]", "[NEW][b][2]", e.Stop("版本相同")]
+        ):
+            self.plan("继续到 prod", dict(inherit=True, to="prod"))
+        self.assertIn("预计创建 2", self.out[0])
+        k, _ = n.decide(self.event("确认"))
+        self.assertEqual(q.batch(self.d, k)["src"], "preview")
+        self.assertIsNone(q.batch(self.d, k)["sha"])
+        self.assertEqual([r["app"] for r in q.jobs(self.d, k)], ["a", "b", "c"])
+
+    def test_dry_non_executable(self):
+        self.plan("a 到 preview 只预检", dict(apps=["a"], to="preview", dry_run=True))
+        with self.assertRaises(e.Stop):
+            n.decide(self.event("确认"))
+
+    def test_bad_arguments(self):
+        for params in (
+            dict(apps=["invented"]),
+            dict(apps=["a"], actor="x"),
+            dict(apps=["a"], apply=True),
+            dict(apps=["../a"]),
+        ):
+            with self.assertRaises(e.Stop):
+                self.plan(params=dict(params, to="prod"))
+        self.assertEqual(self.count(), 0)
+
+    def test_failed_edit_and_reply(self):
+        self.plan()
+        with patch.object(e, "prepare", side_effect=e.Retry("offline")), self.assertRaises(e.Retry):
+            self.plan("移除 b", dict(exclude=["b"]))
+        with self.assertRaises(e.Stop):
+            n.decide(self.event("确认"))
+        with patch.object(self, "send", side_effect=TimeoutError), self.assertRaises(e.Stop):
+            self.plan()
+        with self.assertRaises(e.Stop):
+            n.decide(self.event("确认"))
+
+    def test_preparing(self):
+        def pending(b, text, out):
+            with self.assertRaises(e.Stop):
+                n.decide(self.event("确认"))
+            return "omt_1"
+
+        with self.assertRaises(e.Stop):
+            n.prepare(dict(self.event("a"), args=dict(apps=["a"], to="preview")), pending)
+        self.assertEqual(self.count(), 0)

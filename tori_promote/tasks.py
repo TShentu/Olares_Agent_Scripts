@@ -33,6 +33,15 @@ def db():
       tries INTEGER DEFAULT 0, updated REAL, PRIMARY KEY(batch,app));
     CREATE TABLE IF NOT EXISTS receipts(
       batch TEXT PRIMARY KEY, attempts INTEGER DEFAULT 0, sent REAL, error TEXT);
+    CREATE TABLE IF NOT EXISTS inbound(
+      message TEXT PRIMARY KEY, actor TEXT, chat TEXT, thread TEXT, quoted TEXT, stamp INTEGER,
+      decision TEXT, candidate TEXT, words TEXT, seen REAL);
+    CREATE TABLE IF NOT EXISTS proposals(
+      id TEXT PRIMARY KEY, actor TEXT, chat TEXT, thread TEXT, stamp INTEGER, src TEXT,
+      apps TEXT, status TEXT, delivered INTEGER, expires REAL);
+    CREATE UNIQUE INDEX IF NOT EXISTS current_proposal ON proposals(actor,chat,thread)
+      WHERE status IN ('preparing','pending');
+    CREATE TABLE IF NOT EXISTS anchors(message TEXT PRIMARY KEY, origin TEXT);
     CREATE INDEX IF NOT EXISTS pending ON jobs(status,updated);
     CREATE TRIGGER IF NOT EXISTS notify_change AFTER UPDATE OF status,detail ON jobs
     WHEN NEW.status<>OLD.status OR NEW.detail<>OLD.detail
@@ -86,25 +95,30 @@ def request(raw):
 
 
 def enqueue(raw, message, chat="", actor="cli", thread="", parent="", acknowledge=False):
+    with closing(db()) as d:
+        d.execute("BEGIN IMMEDIATE")
+        result = insert_batch(d, raw, message, chat, actor, thread, parent, acknowledge)
+        d.commit()
+        return result
+
+
+def insert_batch(d, raw, message, chat, actor, thread, parent, acknowledge):
     src, dry, apps, suffix = request(raw)
     dst = e.route(e.config(), src)
     key = hashlib.sha256((chat + "/" + message).encode()).hexdigest()[:20]
     now = time.time()
-    with closing(db()) as d:
-        d.execute("BEGIN IMMEDIATE")
-        if d.execute("SELECT 1 FROM batches WHERE id=?", (key,)).fetchone():
-            return key, False
-        d.execute(
-            "INSERT INTO batches(id,message,chat,actor,thread,src,dst,dry,created,parent) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (key, message, chat, actor, thread, src, dst, int(dry), now, parent),
-        )
-        d.executemany(
-            "INSERT INTO jobs(batch,app,updated,title) VALUES(?,?,?,?)",
-            [(key, a, now, suffix) for a in apps],
-        )
-        if acknowledge and chat and thread != "dm":
-            d.execute("INSERT INTO receipts(batch) VALUES(?)", (key,))
-        d.commit()
+    if d.execute("SELECT 1 FROM batches WHERE id=?", (key,)).fetchone():
+        return key, False
+    d.execute(
+        "INSERT INTO batches(id,message,chat,actor,thread,src,dst,dry,created,parent) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (key, message, chat, actor, thread, src, dst, int(dry), now, parent),
+    )
+    d.executemany(
+        "INSERT INTO jobs(batch,app,updated,title) VALUES(?,?,?,?)",
+        [(key, a, now, suffix) for a in apps],
+    )
+    if acknowledge and chat and thread != "dm":
+        d.execute("INSERT INTO receipts(batch) VALUES(?)", (key,))
     return key, True
 
 

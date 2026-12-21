@@ -121,7 +121,7 @@ def receipt(key):
         return
 
 
-def reply(b, text):
+def reply(b, text, delivered=None):
     post, token, _ = feishu_client()
     thread = b["thread"]
     for n in range(0, len(text), 3000):
@@ -135,6 +135,13 @@ def reply(b, text):
             },
             token,
         )["data"]
+        if delivered is not None:
+            delivered.append((data["message_id"], int(data.get("create_time") or time.time() * 1000)))
+        elif data.get("message_id"):
+            with closing(q.db()) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO anchors VALUES(?,?)", (data["message_id"], b["message"])
+                )
         if thread != "dm":
             thread = data.get("thread_id") or thread
             if not thread:
@@ -243,6 +250,11 @@ def worker(key):
 
 def heartbeat():
     with e.lock("heartbeat"), closing(q.db()) as d:
+        d.execute("DELETE FROM inbound WHERE seen<?", (time.time() - 900,))
+        d.execute(
+            "UPDATE proposals SET status='expired' WHERE status IN ('pending','preparing') AND expires<=?",
+            (time.time(),),
+        )
         for ack in d.execute("SELECT batch FROM receipts WHERE sent IS NULL AND attempts<3"):
             q.spawn("receipt", ack[0], detached=True)
         # Recover orphaned work and failed notifications. A live worker holds its request lock.
@@ -259,10 +271,26 @@ def heartbeat():
 
 def main(argv):
     op, *args = argv
-    if op == "intake":
+    if op == "propose":
+        import proposals
+
+        try:
+            print(
+                proposals.prepare(
+                    json.load(sys.stdin), lambda b, text, out: bounded(reply, b, text, out)
+                )
+            )
+        except e.Stop as ex:
+            print(str(ex))
+    elif op in ("intake", "decide"):
         try:
             payload = json.load(sys.stdin)
-            key, new = q.enqueue(**payload)
+            if op == "decide":
+                import proposals
+
+                key, new = proposals.decide(payload)
+            else:
+                key, new = q.enqueue(**payload)
             if new:
                 q.spawn("worker", key, detached=True)
                 if payload.get("acknowledge"):
