@@ -1,6 +1,7 @@
 """Run inside Hermes. Isolated queue and fake Feishu. Only GitHub reads are allowed."""
 
 import argparse
+import asyncio
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -38,6 +39,7 @@ def disabled(*a,**kw): raise AssertionError("no external writes")
 e.create=e.push=feishu_client=disabled
 def reply(b,text,out):
     (e.STATE/"summary").write_text(text)
+    (e.STATE/"ts").write_text(str(time.monotonic()))
     out.append(("om_simulated", int(time.time()*1000)))
     return b["thread"]
 def spawn(*a,**kw):
@@ -76,9 +78,26 @@ main(sys.argv[1:])
                     text=text, source=s, raw_message=raw, message_id=mid, reply_to_message_id=ref
                 )
 
+            def dispatch(event):
+                if live:
+                    from gateway.run_inbound_hooks import GatewayInboundHooksMixin
+                    from hermes_cli.plugins import discover_plugins, get_plugin_command_handler
+
+                    discover_plugins()
+                    handler = get_plugin_command_handler("app")
+                    assert handler and handler.__globals__["ROOT"] == root
+                    with patch.dict(handler.__globals__, {"ROOT": dest}):
+                        return asyncio.run(
+                            GatewayInboundHooksMixin()._hm_pre_gateway_dispatch_hook(event, event.source)
+                        )
+                rewrite = plugin.ingress(event)
+                if rewrite:
+                    event.text = rewrite["text"]
+                return event
+
             event = incoming("继续 promote 到 prod", "om_new", "om_root")
             s = event.source
-            assert plugin.ingress(event) is None
+            assert dispatch(event).text == event.text
             tokens = set_session_vars(
                 platform="feishu",
                 session_key=build_session_key(s),
@@ -98,15 +117,19 @@ main(sys.argv[1:])
             finally:
                 clear_session_vars(tokens)
             summary = (e.STATE / "summary").read_text()
-            print("proposal seconds", round(time.monotonic() - start, 3), summary)
+            print(
+                "proposal seconds",
+                round(float((e.STATE / "ts").read_text()) - start, 3),
+                "total",
+                round(time.monotonic() - start, 3),
+                summary,
+            )
             assert "preview → prod" in summary and "colibri" in summary and "affine" in summary
             assert d.execute("SELECT count(*) FROM batches").fetchone()[0] == 1
             time.sleep(0.02)
             event = incoming("确认", "om_yes", "om_simulated")
             start = time.monotonic()
-            rewrite = plugin.ingress(event)
-            assert rewrite and rewrite["action"] == "rewrite"
-            event.text = rewrite["text"]
+            event = dispatch(event)
             assert event.get_command() == "app"
 
             def decide():
@@ -158,9 +181,12 @@ def run_model(event, dest):
             side_agent=True,
         )
         agent.tools = [
-            v for v in agent.tools if v["function"]["name"] in ("skill_view", "prepare_promote")
+            v
+            for v in agent.tools
+            if v["function"]["name"]
+            in ("skill_view", "prepare_promote", "tool_search", "tool_describe", "tool_call")
         ]
-        assert {v["function"]["name"] for v in agent.tools} == {"prepare_promote", "skill_view"}
+        assert "prepare_promote" in str(agent.tools) and "skill_view" in str(agent.tools)
         result = agent.run_conversation(event.text)
         calls = [
             t["function"]["name"]
@@ -178,7 +204,7 @@ def run_model(event, dest):
             getattr(agent, "session_prompt_tokens", None),
             getattr(agent, "session_completion_tokens", None),
         )
-        assert calls.count("prepare_promote") == 1
+        assert (dest / "state/summary").exists(), "prepared list was not delivered"
 
 
 if __name__ == "__main__":

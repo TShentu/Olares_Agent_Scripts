@@ -3,8 +3,7 @@ name: tori-promote
 description: 飞书应用晋级、推到预览或正式环境、继续上一批、修改待确认名单及 /app promote 用法。
 ---
 
-用户要晋级时调用一次 prepare_promote。目标 preview 默认从 test，prod 只从 preview。只传本条明确提到的应用名。省略名称、继续或修改时用 inherit，新增用 apps，移除用 exclude。方向不明就追问。只预检用 dry_run。
-
-“继续到 prod”沿用原名单。“去掉 router”沿用当前清单并排除 router。展示和确认由插件处理，只简短说明结果，不复述清单。不得代为确认或调用命令、脚本、gh 提交。
-
-咨询只解释用法，群里先 @Tori。/app promote APP 或 /app promote --from preview --batch A B，可加 --dry-run。
+晋级只调用一次 prepare_promote。参数已知，工具按需加载时直接用 tool_call，无需查表。
+to 为 preview 或 prod，apps 为本句明确应用名数组。继续或修改用 inherit=true，增删用 apps/exclude 数组。仅预检用 dry_run=true。方向不明就追问。
+“继续到 prod”传 {"to":"prod","inherit":true}。插件发送清单，只简答结果。禁止代为确认、用命令或 gh 提交。
+咨询仅解释用法，群里先 @Tori。/app promote APP 默认 test 到 preview，--from preview 到 prod，--batch 批量，--dry-run 预检。
