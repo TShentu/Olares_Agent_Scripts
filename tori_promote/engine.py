@@ -279,6 +279,13 @@ def inspect_app(src, base, app, *, description="", brief=False):
     prefix = f"[{kind}][{app}][{v}]"
     if brief:
         return prefix + (" Resume" if resume else "")
+    # Status changes often carry an upgradeDescription from an earlier release.
+    if resume:
+        if not re.match(r"Resume\b", description, re.I):
+            description = "Resume " + app + (" - " + description if description else "")
+        return prefix + " " + description
+    if kind == "SUSPEND":
+        return prefix + " " + (description or "Suspend " + app)
     suffix = description
     if not suffix and manifest in files:
         try:
@@ -288,10 +295,6 @@ def inspect_app(src, base, app, *, description="", brief=False):
                 suffix = " ".join(m[1].split()[:20])[:160]
         except (Stop, UnicodeError):
             pass
-    if resume and not re.match(r"Resume\b", suffix, re.I):
-        suffix = "Resume " + app + (" - " + suffix if suffix else "")
-    if kind == "SUSPEND" and not suffix:
-        suffix = "Suspend " + app
     return prefix + " " + (suffix or f"Promote {app} {v}")
 
 

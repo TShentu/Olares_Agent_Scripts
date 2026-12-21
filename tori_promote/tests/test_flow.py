@@ -98,6 +98,10 @@ else:
                         (repo / app / "Chart.yaml").write_text("version: " + v)
                     if transitions and apps:
                         (repo / ("alpha" if name == "org/test" else "beta") / ".suspend").touch()
+                        for app in apps:
+                            (repo / app / "OlaresManifest.yaml").write_text(
+                                "spec:\n  upgradeDescription: Old release\n"
+                            )
                     git(repo, "add", ".")
                     git(repo, "commit", "-q", "--allow-empty", "-m", "test")
                 git(
@@ -183,6 +187,7 @@ else:
                     self.assertEqual(q.batch(d, k)["thread"], "omt_fixture")
                     self.assertFalse((base / (k + ".json")).exists())
                     if transitions:
+                        self.assertEqual(rows[2]["title"], "[UPDATE][same][2.1.0] Old release")
                         for app, title, change in [
                             ("alpha", "[SUSPEND][alpha][1.0.0] Suspend alpha", "A"),
                             ("beta", "[UPDATE][beta][2.0.0] Resume beta", "D"),
