@@ -13,6 +13,16 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HERMES_HOME", "/opt/data"))
 ROOT = HOME / "workspace/Olares_Agent_Scripts/tori_promote"
+INTENTS = {
+    "dry_run": "只预检 dry_run=true",
+    "inherit": "沿用名单 inherit=true",
+    "preview": "目标 preview",
+    "prod": "目标 prod",
+    "add": "向原名单追加 apps",
+    "exclude": "从原名单剔除 exclude",
+    "clarify": "先追问",
+    "forget": "删除旧用语",
+}
 
 
 def owner():
@@ -61,7 +71,8 @@ def ingress(event, **kw):
                    AND status='pending' AND delivered<? AND expires>?""",
             (s.user_id, s.chat_id, tid, stamp, time.time()),
         ).fetchone()
-        if getattr(event, "media_urls", None):
+        media = getattr(event, "media_urls", None)
+        if media:
             row = None
         # Keep app-like tokens only briefly, never a transcript. No model-provided identity.
         words = [
@@ -78,7 +89,7 @@ def ingress(event, **kw):
                 tid,
                 quote,
                 stamp,
-                app_fingerprint(s.message_id, text) if row else "",
+                "" if media else app_fingerprint(s.message_id, text),
                 row[0] if row else None,
                 json.dumps(words),
                 time.time(),
@@ -90,7 +101,7 @@ def ingress(event, **kw):
         hint = (
             f"当前有 {len(json.loads(row[2]))} 个应用到 {target} 的待确认文本清单。"
             "只看本轮正文，明确同意整单提交或取消时直接 tool_call 调 decide_promote(action=confirm/cancel, reply=本轮原文)。"
-            "修改用 prepare_promote。疑问或含糊不提交，查版本用 inherit=true,dry_run=true。"
+            "修改用 prepare_promote。疑问或含糊不提交，查版本用 inherit=true,dry_run=true。纠正用语用 learn_promote。"
         )
         return {"action": "rewrite", "text": f"[{hint}]\n{text}"}
 
@@ -173,6 +184,10 @@ def decide(args, **kw):
     return model_request("decide", args)
 
 
+def learn(args, **kw):
+    return model_request("learn", args)
+
+
 def register(ctx):
     ctx.register_command(
         "app",
@@ -181,6 +196,25 @@ def register(ctx):
         args_hint="promote APP | promote --batch APP1 APP2 [--from test|preview] [--dry-run]",
     )
     ctx.register_hook("pre_gateway_dispatch", ingress)
+    ctx.register_tool(
+        name="learn_promote",
+        toolset="skills",
+        handler=learn,
+        schema={
+            "name": "learn_promote",
+            "description": "用户明确纠正晋级用语或要求忘记时记录。仅取本轮短语，不记录身份、应用名或命令，不提交。",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["reply", "phrase", "intent"],
+                "properties": {
+                    "reply": {"type": "string", "description": "本轮正文原文，去掉引用、@和提示"},
+                    "phrase": {"type": "string", "description": "原文中的通用短语，2–16 字"},
+                    "intent": {"type": "string", "enum": list(INTENTS)},
+                },
+            },
+        },
+    )
     names = {"type": "array", "items": {"type": "string"}}
     ctx.register_tool(
         name="prepare_promote",

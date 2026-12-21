@@ -42,6 +42,7 @@ def db():
     CREATE UNIQUE INDEX IF NOT EXISTS current_proposal ON proposals(actor,chat,thread)
       WHERE status IN ('preparing','pending');
     CREATE TABLE IF NOT EXISTS anchors(message TEXT PRIMARY KEY, origin TEXT);
+    CREATE TABLE IF NOT EXISTS corrections(phrase TEXT PRIMARY KEY, intent TEXT, stamp INTEGER);
     CREATE INDEX IF NOT EXISTS pending ON jobs(status,updated);
     CREATE TRIGGER IF NOT EXISTS notify_change AFTER UPDATE OF status,detail ON jobs
     WHEN NEW.status<>OLD.status OR NEW.detail<>OLD.detail

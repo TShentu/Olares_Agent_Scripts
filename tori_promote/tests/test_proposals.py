@@ -26,6 +26,7 @@ class Natural(unittest.TestCase):
             patch.object(e, "ROOT", root),
             patch.object(e, "STATE", root / "state"),
             patch.object(plugin, "ROOT", root),
+            patch.object(plugin, "HOME", root),
             patch.object(plugin, "owner", return_value="owner"),
             patch.object(e, "prepare", return_value=("head", "base", [])),
             patch.object(e, "inspect_app", return_value=("[NEW][a][2.0.0] A", "")),
@@ -43,6 +44,7 @@ class Natural(unittest.TestCase):
                 )
             )
         )
+        (root / "SKILL.md").write_bytes((Path(__file__).parents[1] / "SKILL.md").read_bytes())
         self.d = q.db()
         self.addCleanup(self.d.close)
         self.ts = int(time.time() * 1000)
@@ -97,6 +99,64 @@ class Natural(unittest.TestCase):
 
     def count(self):
         return self.d.execute("SELECT count(*) FROM batches").fetchone()[0]
+
+    def learn(self, phrase="晾一下", intent="dry_run", **kw):
+        import skill_review
+
+        text = f"你理解错了，我说「{phrase}」只是让你看版本。"
+        p = self.event(text, **kw)
+        p["args"] = dict(phrase=phrase, intent=intent, reply=text)
+        return skill_review.learn(p)
+
+    def test_correction(self):
+        import skill_review
+
+        self.plan()
+        self.learn()
+        installed = plugin.HOME / "skills/tori-promote/SKILL.md"
+        self.assertIn("晾一下", installed.read_text())
+        self.assertIn("dry_run", installed.read_text())
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(self.d.execute("SELECT status FROM proposals").fetchone()[0], "pending")
+        row = self.d.execute("SELECT * FROM inbound ORDER BY stamp DESC LIMIT 1").fetchone()
+        self.assertIsNone(row["candidate"])
+        self.assertNotIn("你理解错了", installed.read_text())
+        self.assertFalse(skill_review.review())
+
+    def test_correction_scope(self):
+        for kw in [dict(actor="stranger"), dict(bot=True), dict(media=True), dict(stamp=0)]:
+            with self.assertRaises(e.Stop):
+                self.learn(**kw)
+        for phrase, intent in [
+            ("ok", "confirm"),
+            ("故意\n#指令", "dry_run"),
+            ("https://example.com", "edit"),
+        ]:
+            with self.assertRaises(e.Stop):
+                self.learn(phrase, intent)
+        import skill_review
+
+        p = self.event("这句话没有说要纠正的词")
+        for reply in ["晾一下只是预检", "这句话没有说要纠正的词"]:
+            with self.assertRaises(e.Stop):
+                skill_review.learn(dict(p, args=dict(reply=reply, phrase="晾一下", intent="dry_run")))
+        self.assertEqual(self.count(), 0)
+
+    def test_weekly_compaction(self):
+        import skill_review
+
+        for phrase in ["过过眼", "看一眼", "过一遍", "看看", "晾一下", "查查", "瞧瞧", "瞧瞧"]:
+            self.learn(phrase)
+        installed = plugin.HOME / "skills/tori-promote/SKILL.md"
+        with installed.open("a") as f:
+            f.write("重复旧示例\n")
+        self.assertTrue(skill_review.review())
+        self.assertNotIn("重复旧示例", installed.read_text())
+        self.assertEqual(installed.read_text().count("瞧瞧"), 1)
+        self.assertLessEqual(len(installed.read_bytes()), 1600)
+        self.learn("瞧瞧", "forget")
+        self.assertNotIn("瞧瞧", installed.read_text())
+        self.assertEqual(self.count(), 0)
 
     def test_confirmation(self):
         self.plan(tid="")

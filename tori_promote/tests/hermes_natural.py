@@ -25,7 +25,7 @@ import plugin  # noqa:E402
 def smoke(live, reply="确认提交", expect="confirm", fixture=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
-        for f in ("proposals.py", "tasks.py", "engine.py", "repos.json"):
+        for f in ("proposals.py", "tasks.py", "engine.py", "repos.json", "skill_review.py", "SKILL.md"):
             shutil.copyfile(root / f, dest / f)
         shutil.copytree(root / "plugin", dest / "plugin")
         if not fixture:
@@ -45,7 +45,9 @@ def reply(b,text,out):
 def spawn(*a,**kw):
     with (e.STATE/"started").open("a") as f: print(*a,file=f)
 q.spawn=spawn
-assert sys.argv[1] in ("propose","decide")
+import plugin
+plugin.HOME=e.ROOT
+assert sys.argv[1] in ("propose","decide","learn")
 main(sys.argv[1:])
 """
         )
@@ -156,6 +158,8 @@ main(sys.argv[1:])
                 args = dict(action=expect, reply=reply)
                 if live:
                     run_model(event, dest, decision=True)
+                elif expect == "learn":
+                    print(plugin.learn(dict(reply=reply, phrase="晾一下", intent="dry_run")))
                 else:
                     assert "已入队" in plugin.decide(args)
                 status = d.execute("SELECT status FROM proposals WHERE id='om_new'").fetchone()[0]
@@ -163,9 +167,18 @@ main(sys.argv[1:])
                 if expect != "confirm":
                     assert not (e.STATE / "started").exists()
                     assert d.execute("SELECT count(*) FROM batches").fetchone()[0] == 1
-                    assert (
-                        status == {"cancel": "cancelled", "wait": "pending", "edit": "replaced"}[expect]
-                    )
+                    if expect == "learn":
+                        assert status == "pending"
+                        example = (
+                            (dest / "skills/tori-promote/SKILL.md").read_text().split("## 用语示例")[-1]
+                        )
+                        assert "晾一下" in example and "dry_run" in example, example
+                        print("PASS isolated correction, submission unchanged")
+                    else:
+                        assert (
+                            status
+                            == {"cancel": "cancelled", "wait": "pending", "edit": "replaced"}[expect]
+                        )
                     return
                 assert status == "consumed"
                 assert "已入队" not in plugin.decide(args)
@@ -216,6 +229,7 @@ def run_model(event, dest, decision=False):
                 "skill_view",
                 "prepare_promote",
                 "decide_promote",
+                "learn_promote",
                 "tool_search",
                 "tool_describe",
                 "tool_call",
@@ -250,7 +264,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", action="store_true")
     parser.add_argument("--reply", default="确认提交")
-    parser.add_argument("--expect", choices=["confirm", "cancel", "wait", "edit"], default="confirm")
+    parser.add_argument(
+        "--expect", choices=["confirm", "cancel", "wait", "edit", "learn"], default="confirm"
+    )
     parser.add_argument("--fixture", action="store_true")
     args = parser.parse_args()
     smoke(args.model, args.reply, args.expect, args.fixture)

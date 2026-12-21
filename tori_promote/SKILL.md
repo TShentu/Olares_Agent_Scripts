@@ -1,10 +1,23 @@
 ---
 name: tori-promote
-description: 飞书应用晋级、继续上一批、修改、确认提交或取消晋级清单及 /app promote 用法。
+description: Use when a Feishu user asks about /app promote, 应用晋级、继续上一批、修改或确认清单、取消、纠正晋级用语。
 ---
 
-本轮正文明确同意整单提交或取消时，调用 decide_promote，action 为 confirm 或 cancel，reply 逐字传正文。忽略引用，提问或含糊不提交。
-新建或修改只用 prepare_promote。按需加载时直接用 tool_call。
-to 为 preview 或 prod，apps 为本句明确应用名数组。继续或修改用 inherit=true，增删用 apps/exclude 数组。仅预检用 dry_run=true。方向不明就追问。
-“继续到 prod”传 {"to":"prod","inherit":true}。清单是文本。只简答工具结果，禁用命令或 gh 代交。
-咨询仅解释用法，群里先 @Tori。/app promote APP 默认 test 到 preview，--from preview 到 prod，--batch 批量，--dry-run 预检。
+# Tori 应用晋级
+
+只按本轮正文判断意图。引用只定位名单，含糊先问。按需加载时直接用 tool_call，简答工具结果。
+
+## 建单与修改
+
+用 prepare_promote。to 取 preview 或 prod。apps 只填本句应用名。续推、重试、修改用 inherit=true，增删用 apps 或 exclude。只查版本加 dry_run=true。
+
+“继续到 prod，只看版本” → {"to":"prod","inherit":true,"dry_run":true}
+
+## 回复文本清单
+
+明确同意整单或取消才调 decide_promote，action 取 confirm 或 cancel，reply 逐字传正文。修改后重发文本清单，等新确认。禁止用命令或 gh 代交。
+
+## 纠偏与咨询
+
+明确纠正晋级用语时用 learn_promote，传本轮原文 reply、短语 phrase 和正确意图 intent。纠偏不提交。
+咨询只解释。群里 @Tori，/app promote APP 默认到 preview，--from preview 到 prod，--batch 批量，--dry-run 预检。

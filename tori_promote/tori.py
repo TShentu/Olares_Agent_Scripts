@@ -272,6 +272,14 @@ def heartbeat():
 
 def main(argv):
     op, *args = argv
+    if op == "learn":
+        import skill_review
+
+        try:
+            print(skill_review.learn(json.load(sys.stdin)))
+        except e.Stop as ex:
+            print(str(ex))
+        return
     if op == "propose":
         import proposals
 
