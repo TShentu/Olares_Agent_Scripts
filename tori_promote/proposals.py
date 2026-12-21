@@ -97,11 +97,11 @@ def preview(src, apps, dry):
     count = 0
     for name in apps:
         try:
-            title = e.inspect_app(sha, base, name)
+            title = e.inspect_app(sha, base, name, brief=True)
             for pr in opened:
                 if e.matches(pr, name, cfg["repos"][dst]):
                     raise e.Stop("已有 PR " + pr["html_url"])
-            lines.append(name + " " + title.split("][", 2)[-1].split("]")[0] + " · 可提交")
+            lines.append(title + " · 可提交")
             count += 1
         except e.Retry:
             raise

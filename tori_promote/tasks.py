@@ -199,11 +199,9 @@ def submit(d, b, row, target, source, base, opened):
     for pr in opened:
         if e.matches(pr, app, target):
             raise e.Stop("已有 PR " + pr["html_url"])
-    title = e.inspect_app(b["sha"], base, app)
+    title = e.inspect_app(b["sha"], base, app, description=row["title"])
     if row["rev"]:
         title = row["title"]
-    elif row["title"]:
-        title = title.split(" ", 1)[0] + " " + row["title"]
     if b["dry"]:
         update(d, key, app, status="checked", detail=title)
         return

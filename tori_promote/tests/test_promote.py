@@ -96,8 +96,9 @@ class Cases(unittest.TestCase):
         self.assertLess(e.version("1.2.0-rc.2"), e.version("1.2.0"))
         self.assertEqual(e.version("1.0.0+x"), e.version("1.0.0"))
 
-    def test_git_snapshot(self):
-        subprocess.run(["git", "init", "--bare", "-q", str(e.CACHE)], check=True)
+    def make_ref(self, ver, extra):
+        if not e.CACHE.exists():
+            subprocess.run(["git", "init", "--bare", "-q", str(e.CACHE)], check=True)
 
         def blob(s):
             return e.git("hash-object", "-w", "--stdin", data=s.encode())
@@ -107,17 +108,17 @@ class Cases(unittest.TestCase):
                 "mktree", data="".join(f"{kind} {sha}\t{name}\n" for kind, sha, name in entries).encode()
             )
 
-        def ref(ver, extra):
-            app = tree(
-                [
-                    ("100644 blob", blob("version: " + ver), "Chart.yaml"),
-                    ("100755 blob", blob("x"), extra),
-                ]
-            )
-            root = tree([("040000 tree", app, "sample"), ("100644 blob", blob(ver), "README")])
-            return e.git("commit-tree", root, "-m", "fixture")
+        app = tree(
+            [
+                ("100644 blob", blob("version: " + ver), "Chart.yaml"),
+                ("100755 blob", blob("x"), extra),
+            ]
+        )
+        root = tree([("040000 tree", app, "sample"), ("100644 blob", blob(ver), "README")])
+        return e.git("commit-tree", root, "-m", "fixture")
 
-        a, b = ref("2.0.1", "new"), ref("1.0.0", "remove")
+    def test_git_snapshot(self):
+        a, b = self.make_ref("2.0.1", "new"), self.make_ref("1.0.0", "remove")
         title = e.inspect_app(a, b, "sample")
         self.assertIn("[UPDATE]", title)
         rev = e.snapshot(a, b, "sample", title)
@@ -126,6 +127,34 @@ class Cases(unittest.TestCase):
         for src, dst, msg in [(a, a, "版本相同"), (b, a, "目标版本更高")]:
             with self.assertRaisesRegex(e.Stop, msg):
                 e.inspect_app(src, dst, "sample")
+
+    def test_status_guards(self):
+        on = self.make_ref("1.0.0", "active")
+        off = self.make_ref("1.0.0", ".suspend")
+        newer = self.make_ref("2.0.0", ".suspend")
+        empty = e.git("mktree", data=b"")
+        for src, dst, error in [
+            (on, off, "版本相同"),
+            (off, on, "版本相同"),
+            (on, newer, "目标版本更高"),
+            (off, empty, "无法下架"),
+            (self.make_ref("2.0.0", ".remove"), on, "不支持 REMOVE"),
+        ]:
+            with self.assertRaisesRegex(e.Stop, error):
+                e.inspect_app(src, dst, "sample")
+        self.assertEqual(e.inspect_app(newer, off, "sample", brief=True), "[SUSPEND][sample][2.0.0]")
+
+    def test_single_resume_dry_run(self):
+        src = self.make_ref("2.0.0", "active")
+        target = self.make_ref("1.0.0", ".suspend")
+        key, _ = q.enqueue('sample --dry-run --title "Fix image"', "dry")
+        b = dict(q.batch(self.d, key), sha=src)
+        with patch.object(e, "snapshot") as snapshot:
+            q.submit(self.d, b, q.jobs(self.d, key)[0], {}, {}, target, [])
+            snapshot.assert_not_called()
+        self.assertEqual(
+            q.jobs(self.d, key)[0]["detail"], "[UPDATE][sample][2.0.0] Resume sample - Fix image"
+        )
 
     def submit(self, opened=None):
         q.submit(

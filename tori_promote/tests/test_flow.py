@@ -27,7 +27,10 @@ class Integration(unittest.TestCase):
     def test_natural_batch_refresh(self):
         self.run_batch(True)
 
-    def run_batch(self, natural):
+    def test_suspend_and_resume(self):
+        self.run_batch(True, transitions=True)
+
+    def run_batch(self, natural, transitions=False):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             for f in ("engine.py", "tasks.py", "tori.py"):
@@ -79,9 +82,12 @@ else:
                 patch.object(e, "STATE", base / "state"),
                 patch.object(e, "CACHE", base / "state/cache.git"),
             ):
+                preview = {"beta": "1.0.0", "same": "1.0.0"}
+                if transitions:
+                    preview["alpha"] = "0.9.0"
                 for name, apps in [
                     ("org/test", {"alpha": "1.0.0", "beta": "2.0.0", "same": "1.0.0"}),
-                    ("org/preview", {"beta": "1.0.0", "same": "1.0.0"}),
+                    ("org/preview", preview),
                     ("fixture/preview", {}),
                 ]:
                     repo = base / (name + ".git")
@@ -90,6 +96,8 @@ else:
                     for app, v in apps.items():
                         (repo / app).mkdir()
                         (repo / app / "Chart.yaml").write_text("version: " + v)
+                    if transitions and apps:
+                        (repo / ("alpha" if name == "org/test" else "beta") / ".suspend").touch()
                     git(repo, "add", ".")
                     git(repo, "commit", "-q", "--allow-empty", "-m", "test")
                 git(
@@ -138,6 +146,9 @@ else:
                         def show(b, text, out):
                             self.assertIn("预计创建 2 个", text)
                             self.assertIn("版本相同", text)
+                            if transitions:
+                                self.assertIn("[SUSPEND][alpha][1.0.0]", text)
+                                self.assertIn("[UPDATE][beta][2.0.0] Resume", text)
                             out.append(("om_list", 1100))
                             return "omt_fixture"
 
@@ -171,6 +182,22 @@ else:
                     )
                     self.assertEqual(q.batch(d, k)["thread"], "omt_fixture")
                     self.assertFalse((base / (k + ".json")).exists())
+                    if transitions:
+                        for app, title, change in [
+                            ("alpha", "[SUSPEND][alpha][1.0.0] Suspend alpha", "A"),
+                            ("beta", "[UPDATE][beta][2.0.0] Resume beta", "D"),
+                        ]:
+                            spec = json.loads((base / (app + ".json")).read_text())
+                            self.assertEqual(spec["title"], title)
+                            self.assertTrue(spec["draft"])
+                            ref = spec["head"].split(":")[1]
+                            diff = git(
+                                base / "fixture/preview.git", "diff", "--name-status", ref + "^", ref
+                            )
+                            self.assertEqual(
+                                diff.splitlines(),
+                                [change + "\t" + app + "/.suspend", "M\t" + app + "/Chart.yaml"],
+                            )
                     if natural:
                         self.assertTrue((base / "same.json").exists())
                         self.assertEqual([r["app"] for r in rows if r["pr"]], ["alpha", "beta", "same"])

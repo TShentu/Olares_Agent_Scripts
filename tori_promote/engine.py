@@ -252,14 +252,19 @@ def chart(ref, app):
     return match[1]
 
 
-def inspect_app(src, base, app):
+def inspect_app(src, base, app, *, description="", brief=False):
     if not git("ls-tree", src, "--", app).startswith("040000 tree "):
         raise Stop("来源没有该应用")
-    if git("ls-tree", src, "--", app + "/.remove", app + "/.suspend"):
-        raise Stop("一期只支持新增和更新")
+    remove, suspend, manifest = (
+        app + "/" + name for name in (".remove", ".suspend", "OlaresManifest.yaml")
+    )
+    files = git("ls-tree", "--name-only", src, "--", remove, suspend, manifest).splitlines()
+    if remove in files:
+        raise Stop("一期不支持 REMOVE")
     v = chart(src, app)
     key = version(v)
     kind = "NEW"
+    resume = False
     if git("ls-tree", base, "--", app):
         old = chart(base, app)
         other = version(old)
@@ -267,17 +272,27 @@ def inspect_app(src, base, app):
             raise Stop("版本相同 " + v)
         if key < other:
             raise Stop(f"目标版本更高 {old} > {v}")
-        kind = "UPDATE"
-    suffix = ""
-    if git("ls-tree", src, "--", app + "/OlaresManifest.yaml"):
+        kind = "SUSPEND" if suspend in files else "UPDATE"
+        resume = kind == "UPDATE" and bool(git("ls-tree", base, "--", suspend))
+    elif suspend in files:
+        raise Stop("目标没有该应用，无法下架")
+    prefix = f"[{kind}][{app}][{v}]"
+    if brief:
+        return prefix + (" Resume" if resume else "")
+    suffix = description
+    if not suffix and manifest in files:
         try:
-            raw = git("show", src + ":" + app + "/OlaresManifest.yaml")
+            raw = git("show", src + ":" + manifest)
             m = re.search(r"(?m)^  upgradeDescription:[ \t]*[|>+-]*[ \t]*(.*(?:\n    .*)*)", raw)
             if m:
                 suffix = " ".join(m[1].split()[:20])[:160]
         except (Stop, UnicodeError):
             pass
-    return f"[{kind}][{app}][{v}] " + (suffix or f"Promote {app} {v}")
+    if resume and not re.match(r"Resume\b", suffix, re.I):
+        suffix = "Resume " + app + (" - " + suffix if suffix else "")
+    if kind == "SUSPEND" and not suffix:
+        suffix = "Suspend " + app
+    return prefix + " " + (suffix or f"Promote {app} {v}")
 
 
 def snapshot(src, base, app, title):
