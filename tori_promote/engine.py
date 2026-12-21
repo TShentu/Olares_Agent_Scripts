@@ -252,7 +252,31 @@ def chart(ref, app):
     return match[1]
 
 
-def inspect_app(src, base, app, *, description="", brief=False):
+def manifest_field(raw, section, key):
+    # Parse only the requested section. Other sections can contain Helm directives.
+    block = re.search(rf"(?ms)^{section}:.*?(?=^[^\s#]|\Z)", raw)
+    if block:
+        try:
+            from ruamel.yaml import YAML
+
+            value = YAML(typ="safe").load(block[0])[section].get(key)
+            return value.strip() if isinstance(value, str) else ""
+        except Exception:
+            pass
+    return ""
+
+
+def pr_body(app_title, description):
+    return (
+        f"### App Title\n\n{app_title}\n\n"
+        f"### Description\n\n{description}\n\n"
+        "### Statement\n\n"
+        "- I have tested this application to ensure it is compatible with the Olares OS version "
+        "stated in the `OlaresManifest.yaml`"
+    )
+
+
+def inspect_app(src, base, app, *, title_suffix="", description=None, brief=False):
     if not git("ls-tree", src, "--", app).startswith("040000 tree "):
         raise Stop("来源没有该应用")
     remove, suspend, manifest = (
@@ -278,24 +302,26 @@ def inspect_app(src, base, app, *, description="", brief=False):
         raise Stop("目标没有该应用，无法下架")
     prefix = f"[{kind}][{app}][{v}]"
     if brief:
-        return prefix + (" Resume" if resume else "")
-    # Status changes often carry an upgradeDescription from an earlier release.
-    if resume:
-        if not re.match(r"Resume\b", description, re.I):
-            description = "Resume " + app + (" - " + description if description else "")
-        return prefix + " " + description
-    if kind == "SUSPEND":
-        return prefix + " " + (description or "Suspend " + app)
-    suffix = description
-    if not suffix and manifest in files:
+        return prefix + (" Resume" if resume else ""), ""
+    raw = ""
+    if manifest in files:
         try:
-            raw = git("show", src + ":" + manifest)
-            m = re.search(r"(?m)^  upgradeDescription:[ \t]*[|>+-]*[ \t]*(.*(?:\n    .*)*)", raw)
-            if m:
-                suffix = " ".join(m[1].split()[:20])[:160]
+            raw = git("show", src + ":" + manifest, again=False)
         except (Stop, UnicodeError):
             pass
-    return prefix + " " + (suffix or f"Promote {app} {v}")
+    app_title = manifest_field(raw, "metadata", "title")
+    upgrade = manifest_field(raw, "spec", "upgradeDescription")
+    body = pr_body(app_title, upgrade if description is None else description)
+    # Only the title is shortened. Status changes keep their own title convention.
+    suffix = title_suffix
+    if resume:
+        if not re.match(r"Resume\b", suffix, re.I):
+            suffix = "Resume " + app + (" - " + suffix if suffix else "")
+    elif kind == "SUSPEND":
+        suffix = suffix or "Suspend " + app
+    elif not suffix:
+        suffix = " ".join(upgrade.split()[:20])[:160] or f"Promote {app} {v}"
+    return prefix + " " + suffix, body
 
 
 def snapshot(src, base, app, title):
@@ -323,7 +349,7 @@ def remote(target, branch):
     return result.split()[0] if result else None
 
 
-def create(target, branch, title, source, sha, app):
+def create(target, branch, title, body):
     return api(
         f"repos/{target['repo']}/pulls",
         {
@@ -332,6 +358,6 @@ def create(target, branch, title, source, sha, app):
             "base": target["branch"],
             "draft": True,
             "maintainer_can_modify": False,
-            "body": f"Promote `{app}` from [{source['repo']}@{sha[:10]}]({url(source['repo'])[:-4]}/tree/{sha}/{app}).\n\nOnly the application directory is replaced. Please review before merging.",
+            "body": body,
         },
     )

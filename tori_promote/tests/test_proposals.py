@@ -28,7 +28,7 @@ class Natural(unittest.TestCase):
             patch.object(plugin, "ROOT", root),
             patch.object(plugin, "owner", return_value="owner"),
             patch.object(e, "prepare", return_value=("head", "base", [])),
-            patch.object(e, "inspect_app", return_value="[NEW][a][2.0.0] A"),
+            patch.object(e, "inspect_app", return_value=("[NEW][a][2.0.0] A", "")),
         ):
             ctx.start()
             self.addCleanup(ctx.stop)
@@ -214,7 +214,7 @@ class Natural(unittest.TestCase):
         old, _ = q.enqueue("--batch a b c", "om_root", "oc_1", "owner", "omt_1")
         self.d.execute("UPDATE jobs SET status='failed' WHERE batch=?", (old,))
         with patch.object(
-            e, "inspect_app", side_effect=["[NEW][a][1]", "[NEW][b][2]", e.Stop("版本相同")]
+            e, "inspect_app", side_effect=[("[NEW][a][1]", ""), ("[NEW][b][2]", ""), e.Stop("版本相同")]
         ):
             self.plan("继续到 prod", dict(inherit=True, to="prod"))
         self.assertIn("预计创建 2", self.out[0])

@@ -69,7 +69,7 @@ class Cases(unittest.TestCase):
     def test_haro_args(self):
         self.assertEqual(
             q.request('--from test --batch\nabc\ndef,abc --dry-run --title "fix image"'),
-            ("test", True, ["abc", "def"], "fix image"),
+            ("test", True, ["abc", "def"], "fix image", None),
         )
         for raw in ("a b", "a --apply --dry-run", "--batch", "a --actor user", "--batch a --force"):
             with self.assertRaises(e.Stop):
@@ -89,6 +89,58 @@ class Cases(unittest.TestCase):
         ]:
             with self.assertRaises(e.Stop):
                 q.request(text)
+
+    def test_description_option(self):
+        key, _ = q.enqueue(
+            'sample --title "Short title" --description "Line one\n\n- More details"', "body"
+        )
+        self.assertEqual(q.batch(self.d, key)["description"], "Line one\n\n- More details")
+        self.assertEqual(q.jobs(self.d, key)[0]["title"], "Short title")
+        self.assertEqual(q.request('sample --description ""')[-1], "")
+        for text in (
+            "sample --description",
+            "sample --description --dry-run",
+            "sample --description x --description y",
+        ):
+            with self.assertRaises(e.Stop):
+                q.request(text)
+
+    def test_exact_body(self):
+        self.assertEqual(
+            e.pr_body("Dify Shared", "Line 1\n\n- Line 2"),
+            "### App Title\n\nDify Shared\n\n### Description\n\nLine 1\n\n- Line 2\n\n"
+            "### Statement\n\n- I have tested this application to ensure it is compatible with the "
+            "Olares OS version stated in the `OlaresManifest.yaml`",
+        )
+
+    def test_manifest_fields(self):
+        raw = (
+            "metadata:\n  title: 'Dify Shared'\nentrances:\n  title: Dify\n"
+            "spec:\n  upgradeDescription: |\n    First\n\n    - Second\n  version: 1\n{{- end }}"
+        )
+        self.assertEqual(e.manifest_field(raw, "metadata", "title"), "Dify Shared")
+        self.assertEqual(e.manifest_field(raw, "spec", "upgradeDescription"), "First\n\n- Second")
+        raw = "metadata:\n  title: [\nspec:\n  upgradeDescription: OK"
+        self.assertEqual(e.manifest_field(raw, "metadata", "title"), "")
+        self.assertEqual(e.manifest_field(raw, "spec", "upgradeDescription"), "OK")
+        self.assertEqual(e.manifest_field("spec:\n  version: 1", "spec", "upgradeDescription"), "")
+
+    def test_unreadable_manifest_does_not_block(self):
+        src = self.make_ref("2.0.0", "OlaresManifest.yaml")
+        dst = self.make_ref("1.0.0", "active")
+        git = e.git
+
+        def unreadable(*args, **kw):
+            if args == ("show", src + ":sample/OlaresManifest.yaml"):
+                self.assertFalse(kw["again"])
+                raise e.Stop("unreadable")
+            return git(*args, **kw)
+
+        with patch.object(e, "git", side_effect=unreadable):
+            for custom in (None, "Provided"):
+                title, body = e.inspect_app(src, dst, "sample", description=custom)
+                self.assertTrue(title.startswith("[UPDATE]"))
+                self.assertEqual(body, e.pr_body("", custom or ""))
 
     def test_semver(self):
         self.assertLess(e.version("1.9.9"), e.version("1.10.1"))
@@ -119,7 +171,7 @@ class Cases(unittest.TestCase):
 
     def test_git_snapshot(self):
         a, b = self.make_ref("2.0.1", "new"), self.make_ref("1.0.0", "remove")
-        title = e.inspect_app(a, b, "sample")
+        title, _ = e.inspect_app(a, b, "sample")
         self.assertIn("[UPDATE]", title)
         rev = e.snapshot(a, b, "sample", title)
         self.assertEqual(e.git("rev-parse", a + ":sample"), e.git("rev-parse", rev + ":sample"))
@@ -142,7 +194,9 @@ class Cases(unittest.TestCase):
         ]:
             with self.assertRaisesRegex(e.Stop, error):
                 e.inspect_app(src, dst, "sample")
-        self.assertEqual(e.inspect_app(newer, off, "sample", brief=True), "[SUSPEND][sample][2.0.0]")
+        self.assertEqual(
+            e.inspect_app(newer, off, "sample", brief=True), ("[SUSPEND][sample][2.0.0]", "")
+        )
 
     def test_single_resume_dry_run(self):
         src = self.make_ref("2.0.0", "active")
@@ -150,7 +204,7 @@ class Cases(unittest.TestCase):
         key, _ = q.enqueue('sample --dry-run --title "Fix image"', "dry")
         b = dict(q.batch(self.d, key), sha=src)
         with patch.object(e, "snapshot") as snapshot:
-            q.submit(self.d, b, q.jobs(self.d, key)[0], {}, {}, target, [])
+            q.submit(self.d, b, q.jobs(self.d, key)[0], {}, target, [])
             snapshot.assert_not_called()
         self.assertEqual(
             q.jobs(self.d, key)[0]["detail"], "[UPDATE][sample][2.0.0] Resume sample - Fix image"
@@ -162,7 +216,6 @@ class Cases(unittest.TestCase):
             self.b,
             self.row(),
             self.cfg["repos"]["preview"],
-            self.cfg["repos"]["test"],
             "base",
             opened or [],
         )
@@ -174,7 +227,7 @@ class Cases(unittest.TestCase):
 
     def test_lost_post(self):
         with (
-            patch.object(e, "inspect_app", return_value="title"),
+            patch.object(e, "inspect_app", return_value=("title", "body")),
             patch.object(e, "snapshot", return_value="rev"),
             patch.object(e, "push") as push,
             patch.object(e, "create", side_effect=e.Retry("timeout")) as post,
@@ -189,7 +242,7 @@ class Cases(unittest.TestCase):
 
     def test_lost_push(self):
         with (
-            patch.object(e, "inspect_app", return_value="title"),
+            patch.object(e, "inspect_app", return_value=("title", "body")),
             patch.object(e, "snapshot", return_value="rev"),
             patch.object(e, "push", side_effect=e.Retry("timeout")),
             patch.object(e, "remote", return_value="rev"),

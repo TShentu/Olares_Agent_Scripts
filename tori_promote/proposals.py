@@ -97,7 +97,7 @@ def preview(src, apps, dry):
     count = 0
     for name in apps:
         try:
-            title = e.inspect_app(sha, base, name, brief=True)
+            title, _ = e.inspect_app(sha, base, name, brief=True)
             for pr in opened:
                 if e.matches(pr, name, cfg["repos"][dst]):
                     raise e.Stop("已有 PR " + pr["html_url"])

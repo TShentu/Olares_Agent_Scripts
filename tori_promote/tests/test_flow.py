@@ -5,6 +5,7 @@ from contextlib import closing
 import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ else:
             env = {
                 "PATH": tmp + os.pathsep + os.environ["PATH"],
                 "HOME": tmp,
+                "PYTHONUSERBASE": site.getuserbase(),
                 "HERMES_HOME": tmp,
                 "GH_CONFIG_DIR": tmp,
                 "XDG_CONFIG_HOME": tmp,
@@ -100,7 +102,7 @@ else:
                         (repo / ("alpha" if name == "org/test" else "beta") / ".suspend").touch()
                         for app in apps:
                             (repo / app / "OlaresManifest.yaml").write_text(
-                                "spec:\n  upgradeDescription: Old release\n"
+                                f"metadata:\n  title: {app.upper()} Shared\nspec:\n  upgradeDescription: Old release\n"
                             )
                     git(repo, "add", ".")
                     git(repo, "commit", "-q", "--allow-empty", "-m", "test")
@@ -174,7 +176,12 @@ else:
                             )
                         )
                 else:
-                    k, _ = q.enqueue("--batch alpha beta same beta missing", "om_batch", "group", "user")
+                    k, _ = q.enqueue(
+                        '--batch alpha beta same beta missing --title "Fix image" --description "Fix startup on ARM"',
+                        "om_batch",
+                        "group",
+                        "user",
+                    )
                 with (
                     patch.object(tori, "child", side_effect=lambda b: q.process(b["id"])),
                     patch.object(tori, "reply", return_value="omt_fixture") as send,
@@ -199,6 +206,9 @@ else:
                         ]:
                             spec = json.loads((base / (app + ".json")).read_text())
                             self.assertEqual(spec["title"], title)
+                            self.assertEqual(
+                                spec["body"], e.pr_body(app.upper() + " Shared", "Old release")
+                            )
                             self.assertTrue(spec["draft"])
                             ref = spec["head"].split(":")[1]
                             diff = git(
@@ -237,6 +247,8 @@ else:
                         child.assert_not_called()
                 for app in ("alpha", "beta"):
                     spec = json.loads((base / (app + ".json")).read_text())
+                    self.assertTrue(spec["title"].endswith(" Fix image"))
+                    self.assertEqual(spec["body"], e.pr_body("", "Fix startup on ARM"))
                     self.assertTrue(spec["draft"])
                     ref = spec["head"].split(":")[1]
                     paths = git(base / "fixture/preview.git", "diff", "--name-only", ref + "^", ref)

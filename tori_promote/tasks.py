@@ -26,7 +26,7 @@ def db():
     CREATE TABLE IF NOT EXISTS batches(
       id TEXT PRIMARY KEY, message TEXT UNIQUE, chat TEXT, actor TEXT, thread TEXT,
       src TEXT, dst TEXT, sha TEXT, dry INTEGER, created REAL, parent TEXT,
-      reported TEXT, delivery_error TEXT, attempts INTEGER DEFAULT 0);
+      reported TEXT, delivery_error TEXT, attempts INTEGER DEFAULT 0, description TEXT);
     CREATE TABLE IF NOT EXISTS jobs(
       batch TEXT, app TEXT, status TEXT DEFAULT 'queued', detail TEXT DEFAULT '',
       rev TEXT, base TEXT, title TEXT, pushed INTEGER DEFAULT 0, pr INTEGER, link TEXT,
@@ -49,6 +49,12 @@ def db():
         UPDATE batches SET delivery_error='pending' WHERE id=NEW.batch AND chat<>'';
     END;
     """)
+    if not any(col["name"] == "description" for col in d.execute("PRAGMA table_info(batches)")):
+        # Older queues can be opened by the gateway and heartbeat concurrently.
+        d.execute("BEGIN IMMEDIATE")
+        if not any(col["name"] == "description" for col in d.execute("PRAGMA table_info(batches)")):
+            d.execute("ALTER TABLE batches ADD COLUMN description TEXT")
+        d.commit()
     return d
 
 
@@ -57,11 +63,14 @@ def request(raw):
         words = shlex.split(raw)
     except ValueError:
         raise e.Stop("参数引号未闭合") from None
-    src, names, title = "test", [], ""
+    src, names, title, description = "test", [], "", None
     dry = "--dry-run" in words
     if dry and "--apply" in words:
         raise e.Stop("--dry-run 与 --apply 互斥")
-    if any(words.count(flag) > 1 for flag in ("--batch", "--from", "--title", "--apply", "--dry-run")):
+    if any(
+        words.count(flag) > 1
+        for flag in ("--batch", "--from", "--title", "--description", "--apply", "--dry-run")
+    ):
         raise e.Stop("命令参数重复")
     multi = False
     while words:
@@ -76,6 +85,10 @@ def request(raw):
             title = " ".join(words.pop(0).split())
             if not title or title.startswith("--") or len(title) > 180:
                 raise e.Stop("标题无效，含空格请用引号")
+        elif w == "--description":
+            if not words or words[0].startswith("--"):
+                raise e.Stop("缺少正文说明，含空格请用引号")
+            description = words.pop(0).strip()
         elif w in ("--dry-run", "--apply"):
             continue
         else:
@@ -91,7 +104,7 @@ def request(raw):
         raise e.Stop("需要 appname")
     if len(names) > 1 and not multi:
         raise e.Stop("多个应用请用 /app promote --batch APP1 APP2")
-    return src, dry, list(dict.fromkeys(names)), title
+    return src, dry, list(dict.fromkeys(names)), title, description
 
 
 def enqueue(raw, message, chat="", actor="cli", thread="", parent="", acknowledge=False):
@@ -103,15 +116,15 @@ def enqueue(raw, message, chat="", actor="cli", thread="", parent="", acknowledg
 
 
 def insert_batch(d, raw, message, chat, actor, thread, parent, acknowledge):
-    src, dry, apps, suffix = request(raw)
+    src, dry, apps, suffix, description = request(raw)
     dst = e.route(e.config(), src)
     key = hashlib.sha256((chat + "/" + message).encode()).hexdigest()[:20]
     now = time.time()
     if d.execute("SELECT 1 FROM batches WHERE id=?", (key,)).fetchone():
         return key, False
     d.execute(
-        "INSERT INTO batches(id,message,chat,actor,thread,src,dst,dry,created,parent) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (key, message, chat, actor, thread, src, dst, int(dry), now, parent),
+        "INSERT INTO batches(id,message,chat,actor,thread,src,dst,dry,created,parent,description) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (key, message, chat, actor, thread, src, dst, int(dry), now, parent, description),
     )
     d.executemany(
         "INSERT INTO jobs(batch,app,updated,title) VALUES(?,?,?,?)",
@@ -180,7 +193,7 @@ def confirm(d, b, row):
     update(d, key, app, status=status, detail=detail)
 
 
-def submit(d, b, row, target, source, base, opened):
+def submit(d, b, row, target, base, opened):
     key, app = b["id"], row["app"]
     branch = f"tori/promote/{app}/{key}"
     # A previous write may have succeeded even when no response arrived.
@@ -199,7 +212,9 @@ def submit(d, b, row, target, source, base, opened):
     for pr in opened:
         if e.matches(pr, app, target):
             raise e.Stop("已有 PR " + pr["html_url"])
-    title = e.inspect_app(b["sha"], base, app, description=row["title"])
+    title, body = e.inspect_app(
+        b["sha"], base, app, title_suffix=row["title"], description=b["description"]
+    )
     if row["rev"]:
         title = row["title"]
     if b["dry"]:
@@ -223,7 +238,7 @@ def submit(d, b, row, target, source, base, opened):
                 raise exc
     update(d, key, app, pushed=1, status="creating")
     try:
-        pr = e.create(target, branch, title, source, b["sha"], app)
+        pr = e.create(target, branch, title, body)
     except e.Stop as exc:
         # Never replay an ambiguous POST without checking the fork head first.
         if isinstance(exc, e.Retry) or "422" in str(exc):
@@ -253,7 +268,7 @@ def one(key, app):
                     (app, dst, key, prep["start"]),
                 ).fetchone()
                 opened = e.pulls(target) if recent else prep["opened"]
-                submit(d, b, row, target, c["repos"][b["src"]], prep["base"], opened)
+                submit(d, b, row, target, prep["base"], opened)
         except e.Stop as ex:
             refuse(d, row, ex)
         except Exception as ex:

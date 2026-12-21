@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import signal
 import threading
 import sys
@@ -326,11 +327,11 @@ def main(argv):
         with closing(q.db()) as d:
             print(report(d, args[0]))
     elif op == "submit":
-        key, _ = q.enqueue(" ".join(args), uuid.uuid4().hex)
+        key, _ = q.enqueue(shlex.join(args), uuid.uuid4().hex)
         print(key, flush=True)
         q.spawn("worker", key, detached=True)
     elif op == "check":
-        key, _ = q.enqueue(" ".join(args) + " --dry-run", uuid.uuid4().hex)
+        key, _ = q.enqueue(shlex.join(args) + " --dry-run", uuid.uuid4().hex)
         worker(key)
         with closing(q.db()) as d:
             print(report(d, key))

@@ -4,6 +4,7 @@
 
 ```text
 /app promote example --from test
+/app promote example --title "Fix startup" --description "Fix startup on ARM devices."
 /app promote --batch example other --dry-run
 /app promote --from test --batch
 example
@@ -16,7 +17,10 @@ other
 | `--from test` | 默认值。目标是 preview。 |
 | `--from preview` | 目标是 prod。没有配置 prod 时会在入队前停止。 |
 | `--title "说明"` | 自定义标题说明，保留操作、应用名和版本。新增和普通更新默认取升级说明前 20 个词。下架和恢复默认写 Suspend 或 Resume 加应用名。 |
+| `--description "说明"` | 自定义 PR 正文的 Description。批量时共用这段说明。省略时逐个读取完整的 `spec.upgradeDescription`，显式传 `""` 可留空。 |
 | `--dry-run` | 只读预检，仍有队列和结果回执。不能与显式提交参数 `--apply` 同用。 |
+
+PR 正文只包含 App Title、Description 和固定的 Statement。App Title 取来源应用 `OlaresManifest.yaml` 中的 `metadata.title`。字段缺失或读取失败时对应位置留空，不影响提交。Statement 使用提交人提供的兼容性声明，脚本不执行安装测试。
 
 下架和恢复上架都用同一条 `promote` 指令。脚本根据应用根目录中的 `.suspend` 自动确定标题，按来源原样复制目录。自然语言确认清单会显示操作，确认后按最新快照重新判断。
 
