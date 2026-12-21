@@ -14,7 +14,6 @@ from unittest.mock import patch
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, Platform, build_session_key
 from gateway.session_context import set_session_vars, clear_session_vars
-from hermes_cli.plugin_command_dispatch import invoke_plugin_command
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
@@ -23,14 +22,15 @@ import tasks as q  # noqa:E402
 import plugin  # noqa:E402
 
 
-def smoke(live):
+def smoke(live, reply="确认提交", expect="confirm", fixture=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         for f in ("proposals.py", "tasks.py", "engine.py", "repos.json"):
             shutil.copyfile(root / f, dest / f)
         shutil.copytree(root / "plugin", dest / "plugin")
-        with e.lock("fetch", 5):
-            shutil.copytree(e.CACHE, dest / "state/cache.git")
+        if not fixture:
+            with e.lock("fetch", 5):
+                shutil.copytree(e.CACHE, dest / "state/cache.git")
         main = (root / "tori.py").read_text().split('if __name__ == "__main__":')[0]
         (dest / "tori.py").write_text(
             main
@@ -49,6 +49,16 @@ assert sys.argv[1] in ("propose","decide")
 main(sys.argv[1:])
 """
         )
+        if fixture:
+            (dest / "state").mkdir()
+            (dest / "tori.py").write_text(
+                (dest / "tori.py")
+                .read_text()
+                .replace(
+                    "main(sys.argv[1:])",
+                    'import proposals\nproposals.preview=lambda *a:"preview → prod · colibri affine"\nmain(sys.argv[1:])',
+                )
+            )
         with (
             patch.object(e, "STATE", dest / "state"),
             patch.object(plugin, "ROOT", dest),
@@ -110,7 +120,7 @@ main(sys.argv[1:])
             )
             start = time.monotonic()
             try:
-                if live:
+                if live and not fixture:
                     run_model(event, dest)
                 else:
                     print(plugin.prepare({"inherit": True, "to": "prod"}))
@@ -127,24 +137,40 @@ main(sys.argv[1:])
             assert "preview → prod" in summary and "colibri" in summary and "affine" in summary
             assert d.execute("SELECT count(*) FROM batches").fetchone()[0] == 1
             time.sleep(0.02)
-            event = incoming("确认", "om_yes", "om_simulated")
+            event = dispatch(incoming(reply, "om_yes", "om_root"))
+            assert "decide_promote" in event.text
+            s = event.source
+            tokens = set_session_vars(
+                platform="feishu",
+                session_key=build_session_key(s),
+                session_id="session",
+                chat_id=s.chat_id,
+                chat_type=s.chat_type,
+                thread_id=s.thread_id,
+                user_id=owner,
+                message_id=s.message_id,
+                turn_event=event,
+            )
             start = time.monotonic()
-            event = dispatch(event)
-            assert event.get_command() == "app"
-
-            def decide():
-                return invoke_plugin_command(
-                    plugin.app,
-                    event.get_command_args(),
-                    source=event.source,
-                    session_id="session",
-                    platform="feishu",
-                )
-
-            result = decide()
-            assert result is None, result
-            print("confirmation seconds", round(time.monotonic() - start, 3))
-            assert decide() is not None
+            try:
+                args = dict(action=expect, reply=reply)
+                if live:
+                    run_model(event, dest, decision=True)
+                else:
+                    assert "已入队" in plugin.decide(args)
+                status = d.execute("SELECT status FROM proposals WHERE id='om_new'").fetchone()[0]
+                print("decision seconds", round(time.monotonic() - start, 3), status)
+                if expect != "confirm":
+                    assert not (e.STATE / "started").exists()
+                    assert d.execute("SELECT count(*) FROM batches").fetchone()[0] == 1
+                    assert (
+                        status == {"cancel": "cancelled", "wait": "pending", "edit": "replaced"}[expect]
+                    )
+                    return
+                assert status == "consumed"
+                assert "已入队" not in plugin.decide(args)
+            finally:
+                clear_session_vars(tokens)
             batch = d.execute("SELECT * FROM batches WHERE message='om_yes'").fetchone()
             assert batch["dst"] == "prod" and batch["thread"] == "omt_group"
             assert [r["app"] for r in q.jobs(d, batch["id"])] == ["colibri", "affine"]
@@ -152,8 +178,8 @@ main(sys.argv[1:])
             print("PASS one simulated worker, one receipt, correct scope, replay refused")
 
 
-def run_model(event, dest):
-    # Exercise only the approved skill and preview using a disposable queue.
+def run_model(event, dest, decision=False):
+    # Exercise the installed plugin in a disposable queue with no worker or sender.
     from hermes_cli.config import load_config
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from hermes_cli.plugins import discover_plugins
@@ -164,7 +190,9 @@ def run_model(event, dest):
     c = load_config()["model"]
     runtime = resolve_runtime_provider(requested=c["provider"])
     entry = registry.get_entry("prepare_promote")
-    assert entry
+    assert (
+        entry and registry.get_entry("decide_promote").handler.__globals__ is entry.handler.__globals__
+    )
     with patch.dict(entry.handler.__globals__, {"ROOT": dest}):
         agent = AIAgent(
             model=c["default"],
@@ -184,10 +212,21 @@ def run_model(event, dest):
             v
             for v in agent.tools
             if v["function"]["name"]
-            in ("skill_view", "prepare_promote", "tool_search", "tool_describe", "tool_call")
+            in (
+                "skill_view",
+                "prepare_promote",
+                "decide_promote",
+                "tool_search",
+                "tool_describe",
+                "tool_call",
+            )
         ]
         assert "prepare_promote" in str(agent.tools) and "skill_view" in str(agent.tools)
-        result = agent.run_conversation(event.text)
+        text = event.text
+        if decision:
+            text = '[Replying to: "@Tori /app promote --batch colibri affine"]\n\n' + text
+        result = agent.run_conversation(text)
+        print("response", str(result.get("final_response", ""))[:170])
         calls = [
             t["function"]["name"]
             for m in result.get("messages", [])
@@ -210,4 +249,8 @@ def run_model(event, dest):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", action="store_true")
-    smoke(parser.parse_args().model)
+    parser.add_argument("--reply", default="确认提交")
+    parser.add_argument("--expect", choices=["confirm", "cancel", "wait", "edit"], default="confirm")
+    parser.add_argument("--fixture", action="store_true")
+    args = parser.parse_args()
+    smoke(args.model, args.reply, args.expect, args.fixture)

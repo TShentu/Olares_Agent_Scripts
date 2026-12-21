@@ -49,7 +49,9 @@ class Natural(unittest.TestCase):
         self.msg = 0
         self.out = []
 
-    def event(self, text, tid="omt_1", quote="", actor="owner", stamp=None, chat="oc_1", bot=False):
+    def event(
+        self, text, tid="omt_1", quote="", actor="owner", stamp=None, chat="oc_1", bot=False, media=False
+    ):
         self.msg += 1
         mid = "om_" + str(self.msg)
         self.ts += 100
@@ -68,11 +70,20 @@ class Natural(unittest.TestCase):
                 source=src,
                 message_id=mid,
                 text=text,
+                media_urls=["file"] if media else [],
                 reply_to_message_id=quote,
                 raw_message=NS(event=NS(message=raw)),
             )
         )
-        return dict(message=mid, actor=actor, chat=chat, thread=tid, parent="parent", acknowledge=True)
+        return dict(
+            message=mid,
+            actor=actor,
+            chat=chat,
+            thread=tid,
+            parent="parent",
+            acknowledge=True,
+            args=dict(action="confirm", reply=text),
+        )
 
     def send(self, b, text, out):
         self.out.append(text)
@@ -91,8 +102,9 @@ class Natural(unittest.TestCase):
         self.plan(tid="")
         self.assertIn("预计创建 2", self.out[0])
         self.assertEqual(self.count(), 0)
-        p = self.event("确认", quote="om_root")
-        self.assertEqual(self.result["text"], "/app _decision")
+        p = self.event("确认提交", quote="om_root")
+        self.assertIn("decide_promote", self.result["text"])
+        self.assertTrue(self.result["text"].endswith("\n确认提交"))
         key, new = n.decide(p)
         self.assertTrue(new)
         self.assertEqual(q.batch(self.d, key)["thread"], "omt_1")
@@ -129,11 +141,22 @@ class Natural(unittest.TestCase):
             self.assertEqual(sum(pool.map(decide, clicks)), 1)
         self.assertEqual(self.count(), 1)
 
-    def test_no_accidental_confirmation(self):
+    def test_model_decision_required(self):
         self.plan()
-        for text in ("确认？", "先别执行", "确认一下版本", "确认，但去掉 b", "/app _decision", "好的"):
+        for text in ("确认？", "先别执行", "确认一下版本", "确认，但去掉 b", "好的"):
             p = self.event(text)
-            self.assertIsNone(self.result)
+            self.assertFalse(self.result["text"].startswith("/"))
+            self.assertEqual(self.count(), 0)
+            with self.assertRaises(e.Stop):
+                n.decide(dict(p, args=None))
+            # A fabricated or quoted approval cannot replace this turn's actual reply.
+            with self.assertRaises(e.Stop):
+                n.decide(dict(p, args=dict(action="confirm", reply="确认提交")))
+        with self.assertRaises(e.Stop):
+            n.decide(self.event("/app _decision"))
+        for extra in (dict(actor="someone"), dict(apps=["x"]), dict(to="prod"), dict(action="yes")):
+            p = self.event("照清单全推吧")
+            p["args"].update(extra)
             with self.assertRaises(e.Stop):
                 n.decide(p)
         for kw in (
@@ -141,16 +164,29 @@ class Natural(unittest.TestCase):
             dict(chat="oc_bad"),
             dict(actor="other"),
             dict(bot=True),
+            dict(media=True),
             dict(stamp=0),
         ):
             with self.assertRaises(e.Stop):
                 n.decide(self.event("确认", **kw))
         self.assertEqual(self.count(), 0)
 
+    def test_same_turn_cannot_create_and_confirm(self):
+        p = self.plan()
+        with self.assertRaises(e.Stop):
+            n.decide(dict(p, args=dict(action="confirm", reply="把 a b 推到 preview")))
+        msg = self.event("就照这份名单开 PR 吧。")
+        n.decide(msg)
+        with self.assertRaises(e.Stop):
+            n.prepare(dict(msg, args=dict(to="prod", inherit=True)), self.send)
+        self.assertEqual(self.count(), 1)
+
     def test_cancel_and_expiry(self):
         self.plan()
         with self.assertRaisesRegex(e.Stop, "已取消"):
-            n.decide(self.event("取消"))
+            p = self.event("这批取消吧")
+            p["args"]["action"] = "cancel"
+            n.decide(p)
         self.plan()
         p = self.event("确认")
         self.d.execute("UPDATE proposals SET expires=0")

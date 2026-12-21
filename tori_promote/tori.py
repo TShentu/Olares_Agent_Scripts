@@ -295,6 +295,8 @@ def main(argv):
                 q.spawn("worker", key, detached=True)
                 if payload.get("acknowledge"):
                     q.spawn("receipt", key, detached=True)
+                if op == "decide":
+                    print(f"已入队 {key}，结果将回复原话题。")
         except e.Stop as exc:
             print(str(exc))
     elif op == "receipt":

@@ -111,7 +111,7 @@ def preview(src, apps, dry):
     tail = (
         "仅预检，未提交。"
         if dry
-        else f"确认范围为全部 {len(apps)} 个应用。执行时按最新版本重新检查，预计跳过项也可能提交。请在 10 分钟内回复「确认」或「取消」，群里请 @Tori。"
+        else f"确认范围为全部 {len(apps)} 个应用。执行时按最新版本重新检查，预计跳过项也可能提交。请在 10 分钟内在本话题说明是否提交整单，群里请 @Tori。"
     )
     return "\n".join([head, *lines, tail])
 
@@ -121,7 +121,10 @@ def prepare(p, send):
         d.execute("BEGIN IMMEDIATE")
         ev = inbound(d, p)
         mid = ev["message"]
-        if ev["decision"] or d.execute("SELECT 1 FROM proposals WHERE id=?", (mid,)).fetchone():
+        if d.execute(
+            "SELECT 1 FROM proposals WHERE id=? UNION ALL SELECT 1 FROM batches WHERE message=?",
+            (mid, mid),
+        ).fetchone():
             raise e.Stop("此消息已处理，请查看原话题。")
         scope = (ev["actor"], ev["chat"], ev["thread"] or mid)
         old = d.execute(
@@ -178,6 +181,15 @@ def prepare(p, send):
 
 
 def decide(p):
+    p = p.copy()
+    args = p.pop("args", None)
+    if (
+        not isinstance(args, dict)
+        or set(args) != {"action", "reply"}
+        or args["action"] not in ("confirm", "cancel")
+        or not isinstance(args["reply"], str)
+    ):
+        raise e.Stop("请明确确认或取消当前清单。")
     with closing(q.db()) as d:
         d.execute("BEGIN IMMEDIATE")
         ev = inbound(d, p)
@@ -185,8 +197,10 @@ def decide(p):
             """SELECT * FROM proposals WHERE id=? AND actor=? AND chat=? AND thread=? AND """ + ACTIVE,
             (ev["candidate"], ev["actor"], ev["chat"], ev["thread"]),
         ).fetchone()
-        if not item or ev["decision"] not in ("yes", "no"):
+        if not item:
             raise e.Stop("没有匹配的有效清单。")
+        if ev["decision"] != app_fingerprint(ev["message"], args["reply"].strip()):
+            raise e.Stop("未能核对本轮回复，请在原话题明确说明是否提交。")
         if item["expires"] <= time.time():
             d.execute("UPDATE proposals SET status='expired' WHERE id=?", (item["id"],))
             d.commit()
@@ -195,7 +209,7 @@ def decide(p):
             raise e.Stop("引用与当前清单不符，请引用最新清单。")
         if ev["stamp"] <= (item["delivered"] or item["stamp"]):
             raise e.Stop("消息早于当前清单，请查看最新清单。")
-        if ev["decision"] == "no":
+        if args["action"] == "cancel":
             d.execute("UPDATE proposals SET status='cancelled' WHERE id=?", (item["id"],))
             d.commit()
             raise e.Stop("已取消。")

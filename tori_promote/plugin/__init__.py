@@ -1,4 +1,4 @@
-"""Trusted Feishu metadata enters here. Only the authenticated command can commit a proposal."""
+"""Bind model decisions to a fresh user reply and its already delivered proposal."""
 
 import hashlib
 import json
@@ -13,8 +13,6 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("HERMES_HOME", "/opt/data"))
 ROOT = HOME / "workspace/Olares_Agent_Scripts/tori_promote"
-YES = {"确认", "执行", "可以，执行吧", "可以,执行吧"}
-NO = {"取消", "取消执行"}
 
 
 def owner():
@@ -57,27 +55,21 @@ def ingress(event, **kw):
     # Feishu supplies the topic root even when the user has not explicitly quoted anything.
     if tid and tid != "dm" and quote == getattr(raw, "root_id", None):
         quote = ""
-    action = "yes" if text in YES else "no" if text in NO else ""
-    if getattr(event, "media_urls", None):
-        action = ""
     with closing(sqlite3.connect(ROOT / "state/tasks.sqlite", timeout=1)) as d:
-        candidate = None
-        if action:
-            row = d.execute(
-                """SELECT id FROM proposals WHERE actor=? AND chat=? AND thread=?
-                        AND status IN ('preparing','pending')""",
-                (s.user_id, s.chat_id, tid),
-            ).fetchone()
-            if not row:
-                return
-            candidate = row[0]
+        row = d.execute(
+            """SELECT id,src,apps FROM proposals WHERE actor=? AND chat=? AND thread=?
+                   AND status='pending' AND delivered<? AND expires>?""",
+            (s.user_id, s.chat_id, tid, stamp, time.time()),
+        ).fetchone()
+        if getattr(event, "media_urls", None):
+            row = None
         # Keep app-like tokens only briefly, never a transcript. No model-provided identity.
         words = [
             app_fingerprint(s.message_id, w)
             for w in set(re.findall(r"[A-Za-z0-9_-]+", text))
             if len(w) <= 100
         ]
-        d.execute(
+        added = d.execute(
             "INSERT OR IGNORE INTO inbound VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 s.message_id,
@@ -86,15 +78,21 @@ def ingress(event, **kw):
                 tid,
                 quote,
                 stamp,
-                action,
-                candidate,
+                app_fingerprint(s.message_id, text) if row else "",
+                row[0] if row else None,
                 json.dumps(words),
                 time.time(),
             ),
-        )
+        ).rowcount
         d.commit()
-    if action:
-        return {"action": "rewrite", "text": "/app _decision"}
+    if row and added:
+        target = "prod" if row[1] == "preview" else "preview"
+        hint = (
+            f"当前有 {len(json.loads(row[2]))} 个应用到 {target} 的待确认文本清单。"
+            "只看本轮正文，明确同意整单提交或取消时直接用 decide_promote(action=confirm/cancel, reply=本轮原文)。"
+            "变更用 prepare_promote，疑问或含糊不提交。"
+        )
+        return {"action": "rewrite", "text": f"[{hint}]\n{text}"}
 
 
 def invoke(op, payload):
@@ -130,8 +128,6 @@ def app(raw_args, *, source, session_id="", platform="", **kw):
             parent=session_id,
             thread=thread(source.chat_type, source.thread_id),
         )
-        if raw_args.strip() == "_decision":
-            return invoke("decide", payload)
         parts = raw_args.strip().split(None, 1)
         if not parts or parts[0] != "promote" or len(parts) == 1 or parts[1] in ("help", "--help"):
             return "用法 /app promote APP 或 /app promote --batch APP1 APP2 [--from test|preview] [--dry-run]"
@@ -140,7 +136,7 @@ def app(raw_args, *, source, session_id="", platform="", **kw):
         return "任务受理异常，请核对权限或队列。"
 
 
-def prepare(args, **kw):
+def model_request(op, args):
     from gateway.session_context import bound_session_key, get_session_env
 
     def field(key):
@@ -154,19 +150,27 @@ def prepare(args, **kw):
             or field("ACTOR_ID") != owner()
             or not field("MESSAGE_ID")
         ):
-            return "仅限 Tori 绑定的飞书用户在原会话预检。"
-        return invoke(
-            "propose",
-            dict(
-                actor=field("ACTOR_ID"),
-                chat=field("CHAT_ID"),
-                message=field("MESSAGE_ID"),
-                thread=thread(field("CHAT_TYPE"), field("THREAD_ID")),
-                args=args,
-            ),
+            return "仅限 Tori 绑定的飞书用户在原会话操作。"
+        payload = dict(
+            actor=field("ACTOR_ID"),
+            chat=field("CHAT_ID"),
+            message=field("MESSAGE_ID"),
+            thread=thread(field("CHAT_TYPE"), field("THREAD_ID")),
+            args=args,
         )
+        if op == "decide":
+            payload.update(parent=field("ID"), acknowledge=field("CHAT_TYPE") in ("group", "thread"))
+        return invoke(op, payload)
     except Exception:
-        return "预检未完成，请检查连接。不要代为提交。"
+        return "操作结果未知，请核对原话题和队列，勿重复提交。"
+
+
+def prepare(args, **kw):
+    return model_request("propose", args)
+
+
+def decide(args, **kw):
+    return model_request("decide", args)
 
 
 def register(ctx):
@@ -184,7 +188,7 @@ def register(ctx):
         handler=prepare,
         schema={
             "name": "prepare_promote",
-            "description": "飞书应用晋级预检并发清单，不能提交。只传本句明确应用。继续或修改用 inherit。",
+            "description": "晋级预检并发文本清单。只传本句明确应用。继续或修改用 inherit。确认用 decide_promote。",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
@@ -194,6 +198,27 @@ def register(ctx):
                     "inherit": {"type": "boolean"},
                     "exclude": names,
                     "dry_run": {"type": "boolean"},
+                },
+            },
+        },
+    )
+    ctx.register_tool(
+        name="decide_promote",
+        toolset="skills",
+        handler=decide,
+        schema={
+            "name": "decide_promote",
+            "description": "本轮用户明确同意整份晋级清单则提交，明确取消则取消。仅看新正文，忽略引用。提问、修改、附条件或含糊时禁用。",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["action", "reply"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["confirm", "cancel"]},
+                    "reply": {
+                        "type": "string",
+                        "description": "逐字复制本轮用户正文，保留标点，去掉引用、@和提示。",
+                    },
                 },
             },
         },

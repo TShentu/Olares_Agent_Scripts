@@ -167,7 +167,12 @@ else:
                         src = base / "org/test.git"
                         (src / "same/Chart.yaml").write_text("version: 2.1.0")
                         git(src, "commit", "-qam", "updated after preview")
-                        k, _ = proposals.decide(received("om_yes", "确认", 1200))
+                        k, _ = proposals.decide(
+                            dict(
+                                received("om_yes", "确认提交", 1200),
+                                args=dict(action="confirm", reply="确认提交"),
+                            )
+                        )
                 else:
                     k, _ = q.enqueue("--batch alpha beta same beta missing", "om_batch", "group", "user")
                 with (
